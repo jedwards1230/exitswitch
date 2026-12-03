@@ -1,0 +1,30 @@
+# Build artifacts
+/exitswitch
+dist/
+bin/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Claude Code local overrides and worktrees (never commit)
+.claude/settings.local.json
+.claude/worktrees/
+
+# Editor and OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Test coverage / profiles
+*.out
+*.prof
+coverage/
+
+# Temporary files
+*.tmp
+tmp/
