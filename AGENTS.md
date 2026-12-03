@@ -44,13 +44,16 @@ go run ./cmd/exitswitch --version
    gluetun has accepted the settings request, so a failed swap never becomes the
    location restored at the next start.
 4. **One swap at a time.** A swap (and the startup restore) holds a mutex taken with
-   `TryLock`; a concurrent request gets `409`, it never queues.
+   `TryLock`; a concurrent request gets `409` (`503` while the restore still waits for
+   gluetun), it never queues. `Start` takes the lock for the restore before the control
+   listener serves.
 5. **Reload never changes listeners or identity.** Hot reload applies `locations`,
    `default` and `auth.allow` only. `listen`, `opsListen`, `gluetun.url`, `stateFile`
    and `auth.identityHeader` changes are logged as "restart required" and ignored; an
    invalid config keeps the old one.
 6. **No identity header, no public listener.** With `auth.identityHeader` empty the
-   process refuses to start unless `listen` is loopback. With it set, every request on
+   process refuses to start unless `listen` is loopback, and every request must carry a
+   loopback `Host` (DNS-rebinding guard). With it set, every request on
    `listen` must carry exactly one non-empty value (matching `auth.allow` when
    non-empty), and state-changing requests must also pass the cross-site check.
 7. **`opsListen` serves only `/healthz`, `/readyz` and `/metrics`.** No control route
@@ -77,9 +80,13 @@ go run ./cmd/exitswitch --version
   symlink, which file-change watches miss and which can keep mtimes, so reload hashes
   the content every ~10 s. A test that edits the config must wait for a poll, not an
   event; in a cluster the kubelet adds up to a minute before the file changes.
-- **Startup holds the swap lock.** Until gluetun answers and the restore settles, user
-  swaps get 409 and the page shows a swap in progress. Tests that swap must first wait
+- **Startup holds the swap lock.** While the restore waits for gluetun, user swaps get
+  503 (`ErrStartingUp`) and the page does not claim a swap is running; once gluetun
+  answers and until the restore settles they get 409. Tests that swap must first wait
   for the restore (the harness's `waitRestored`).
+- **A failed settings PUT may still have switched.** gluetun applies settings on its own
+  context, so a lost response (timeout, transport error, shutdown) is followed by a
+  re-read of the selection; only a non-2xx answer is a definite rejection.
 - **The proxy is the authentication.** exitswitch never verifies who sent the identity
   header; anything that can reach `listen` directly can forge it. That is why a
   non-loopback `listen` without the header is refused, not merely warned about.

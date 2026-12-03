@@ -59,11 +59,82 @@ func TestNoIdentityHeaderOnLoopback(t *testing.T) {
 	h := newHarness(t, harnessOpts{yaml: func(u, st string) string {
 		return strings.Replace(testConfig(u, st, "[]"), "  identityHeader: Tailscale-User-Login\n", "", 1)
 	}})
-	req := h.request(t, http.MethodGet, "/api/v1/status", "")
-	req.Header.Del("Tailscale-User-Login")
-	resp, body := h.do(t, req)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"user":""`) {
-		t.Errorf("status = %d body %s, want 200 with an empty user", resp.StatusCode, body)
+	tests := []struct {
+		host string
+		want int
+	}{
+		{"127.0.0.1:8080", http.StatusOK},
+		{"localhost:8080", http.StatusOK},
+		{"[::1]:8080", http.StatusOK},
+		{"localhost", http.StatusOK},
+		{"127.0.0.1", http.StatusOK},
+		// DNS rebinding: an attacker's name resolving to 127.0.0.1.
+		{"rebind.attacker.example:8080", http.StatusForbidden},
+		{"rebind.attacker.example", http.StatusForbidden},
+		{"10.0.0.5:8080", http.StatusForbidden},
+		{"localhost.attacker.example:8080", http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		for _, path := range []string{"/", "/api/v1/status"} {
+			req := h.request(t, http.MethodGet, path, "")
+			req.Header.Del("Tailscale-User-Login")
+			req.Host = tc.host
+			resp, body := h.do(t, req)
+			if resp.StatusCode != tc.want {
+				t.Errorf("Host %s GET %s = %d, want %d", tc.host, path, resp.StatusCode, tc.want)
+			}
+			if path == "/api/v1/status" && tc.want == http.StatusOK && !strings.Contains(body, `"user":""`) {
+				t.Errorf("status body %s, want an empty user", body)
+			}
+		}
+	}
+	req := h.request(t, http.MethodPut, "/api/v1/location", `{"id":"jp"}`)
+	req.Header.Set("Content-Type", "application/json")
+	req.Host = "rebind.attacker.example:8080"
+	if resp, _ := h.do(t, req); resp.StatusCode != http.StatusForbidden || len(h.fake.Puts()) != 0 {
+		t.Errorf("rebinding swap = %d, want 403 and no PUT", resp.StatusCode)
+	}
+}
+
+func TestFormSelectErrorPages(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(t *testing.T, h *harness)
+		body    string
+		want    int
+		message string
+	}{
+		{name: "unknown id", body: "id=zz", want: http.StatusNotFound, message: "Unknown location."},
+		{name: "oversized form", body: "id=" + strings.Repeat("a", 8<<10), want: http.StatusBadRequest, message: "Could not read the form."},
+		{name: "starting up", prepare: func(_ *testing.T, h *harness) {
+			h.fake.Update(func(s *fakeState) { s.Down = true })
+			h.svc.Start()
+		}, body: "id=jp", want: http.StatusServiceUnavailable, message: "starting up and waiting for gluetun"},
+		{name: "shutting down", prepare: func(_ *testing.T, h *harness) { h.svc.Close() },
+			body: "id=jp", want: http.StatusServiceUnavailable, message: "shutting down"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, harnessOpts{})
+			if tc.prepare != nil {
+				tc.prepare(t, h)
+			}
+			req := h.request(t, http.MethodPost, "/select", tc.body)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			resp, body := h.do(t, req)
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+			if !strings.Contains(body, `<div class="card msg" role="alert">`) || !strings.Contains(body, tc.message) {
+				t.Errorf("error page lacks the visible message %q", tc.message)
+			}
+			if !strings.Contains(body, `<form method="post" action="/select">`) {
+				t.Error("error page lacks the swap buttons")
+			}
+			if len(h.fake.Puts()) != 0 {
+				t.Error("a rejected form reached gluetun")
+			}
+		})
 	}
 }
 

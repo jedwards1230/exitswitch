@@ -23,6 +23,7 @@ var (
 	ErrUnknownLocation = errors.New("unknown location id")
 	ErrSwapInProgress  = errors.New("a swap is already in progress")
 	ErrShuttingDown    = errors.New("exitswitch is shutting down")
+	ErrStartingUp      = errors.New("exitswitch is starting up and waiting for gluetun")
 	ErrRefused         = errors.New("swap refused")
 	ErrGluetun         = errors.New("gluetun rejected or failed the settings change")
 	ErrTimeout         = errors.New("timed out waiting for the new exit to come up")
@@ -88,10 +89,13 @@ type Service struct {
 	// request fails fast with ErrSwapInProgress.
 	swapMu sync.Mutex
 
-	mu       sync.Mutex // guards the fields below
-	current  *config.Location
-	swapping bool
-	lastSwap *SwapRecord
+	mu         sync.Mutex // guards the fields below
+	current    *config.Location
+	swapping   bool
+	startingUp bool // the startup restore is still waiting for gluetun
+	closed     bool // Close was called; no new goroutines may join wg
+	lastSwap   *SwapRecord
+	stateErr   string // last state-file write error, "" after a success
 
 	// lifetime is canceled by Close; it bounds swaps that outlive the
 	// HTTP request that started them.
@@ -130,21 +134,40 @@ func (s *Service) Config() *config.Config { return s.cfg.Load() }
 func (s *Service) Ready() bool { return s.cfg.Load() != nil && s.reachable.Load() }
 
 // Close cancels in-flight swaps and background loops and waits for them.
+// After Close, StartSwap fails with ErrShuttingDown.
 func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	s.cancel()
 	s.wg.Wait()
 }
 
 // Start launches the background loops: the startup wait-and-restore, the
-// gluetun probe, and the config reload poller.
+// gluetun probe, and the config reload poller. It takes the swap lock for the
+// restore before returning, so no user swap can run ahead of the restore.
 func (s *Service) Start() {
+	s.swapMu.Lock()
+	s.mu.Lock()
+	s.startingUp = true
+	s.mu.Unlock()
 	s.goLoop(s.restore)
 	s.goLoop(s.probeLoop)
 	s.goLoop(s.reloadLoop)
 }
 
+// goLoop runs fn on the service lifetime in a tracked goroutine. After Close
+// it runs fn inline instead (it returns at once on the canceled context), so
+// wg.Add never races Close's wg.Wait.
 func (s *Service) goLoop(fn func(context.Context)) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		fn(s.lifetime)
+		return
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
 		fn(s.lifetime)
@@ -152,22 +175,37 @@ func (s *Service) goLoop(fn func(context.Context)) {
 }
 
 // StartSwap validates id against the running config and starts a swap in the
-// background. It fails fast with ErrUnknownLocation, ErrSwapInProgress or
-// ErrShuttingDown; otherwise the returned channel receives the swap's final
-// error (nil on success) exactly once.
+// background. It fails fast with ErrUnknownLocation, ErrSwapInProgress,
+// ErrStartingUp or ErrShuttingDown; otherwise the returned channel receives
+// the swap's final error (nil on success) exactly once.
 func (s *Service) StartSwap(id, by string) (<-chan error, error) {
 	loc, ok := s.cfg.Load().Location(id)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownLocation, id)
 	}
-	if s.lifetime.Err() != nil {
+	if !s.swapMu.TryLock() {
+		s.mu.Lock()
+		closed, starting := s.closed, s.startingUp
+		s.mu.Unlock()
+		switch {
+		case closed:
+			return nil, ErrShuttingDown
+		case starting:
+			return nil, ErrStartingUp
+		default:
+			return nil, ErrSwapInProgress
+		}
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.swapMu.Unlock()
 		return nil, ErrShuttingDown
 	}
-	if !s.swapMu.TryLock() {
-		return nil, ErrSwapInProgress
-	}
-	done := make(chan error, 1)
+	s.swapping = true
 	s.wg.Add(1)
+	s.mu.Unlock()
+	done := make(chan error, 1)
 	go func() {
 		defer s.wg.Done()
 		defer s.swapMu.Unlock()
@@ -195,14 +233,14 @@ func (s *Service) swap(ctx context.Context, loc config.Location, by string) (err
 		s.mu.Unlock()
 	}()
 
-	// Refuse up front when gluetun uses the custom provider. Reading the
-	// settings may be forbidden by gluetun's auth config; that only costs
-	// this safety check, so carry on.
+	// Refuse up front when gluetun's settings cannot work with a country
+	// switch. Reading the settings may be forbidden by gluetun's auth config;
+	// that only costs these safety checks, so carry on.
 	if sel, serr := s.gl.Selection(ctx); serr != nil {
 		log.Debug("could not read gluetun settings before swap", "error", serr)
-	} else if strings.EqualFold(sel.Provider, gluetun.ProviderCustom) {
+	} else if rerr := refusal(sel); rerr != nil {
 		result = metrics.ResultRefused
-		return fmt.Errorf("%w: gluetun uses the %q provider, which has no server list to select from", ErrRefused, gluetun.ProviderCustom)
+		return rerr
 	}
 
 	preIP := ""
@@ -212,14 +250,29 @@ func (s *Service) swap(ctx context.Context, loc config.Location, by string) (err
 
 	outcome, perr := s.gl.SetSelection(ctx, loc.Countries, loc.Cities)
 	if perr != nil {
-		if ctx.Err() != nil {
+		// gluetun applies settings on its own context, so when the response
+		// is lost (transport error, client timeout, our shutdown) the switch
+		// may still have happened. A non-2xx answer is a definite rejection.
+		var herr *gluetun.HTTPError
+		applied := !errors.As(perr, &herr) && s.selectionApplied(ctx, loc)
+		switch {
+		case applied && ctx.Err() == nil:
+			log.Warn("lost gluetun's response to the settings update, but it applied the location; waiting for the tunnel", "error", perr)
+		case applied:
+			s.persist(loc.ID)
+			s.setCurrent(loc)
+			result = metrics.ResultCanceled
+			return fmt.Errorf("%w (gluetun applied the location anyway): %w", ErrCanceled, perr)
+		case ctx.Err() != nil:
 			result = metrics.ResultCanceled
 			return fmt.Errorf("%w: %w", ErrCanceled, perr)
+		default:
+			result = metrics.ResultGluetunError
+			return fmt.Errorf("%w: %w", ErrGluetun, perr)
 		}
-		result = metrics.ResultGluetunError
-		return fmt.Errorf("%w: %w", ErrGluetun, perr)
+	} else {
+		log.Info("gluetun accepted settings", "outcome", outcome)
 	}
-	log.Info("gluetun accepted settings", "outcome", outcome)
 
 	s.persist(loc.ID)
 	s.setCurrent(loc)
@@ -281,12 +334,53 @@ func (s *Service) waitForTunnel(ctx context.Context, preIP string, unchanged boo
 	}
 }
 
+// refusal explains why gluetun's current settings rule out a country
+// switch, or returns nil.
+func refusal(sel gluetun.Selection) error {
+	if strings.EqualFold(sel.Provider, gluetun.ProviderCustom) {
+		return fmt.Errorf("%w: gluetun uses the %q provider, which has no server list to select from", ErrRefused, gluetun.ProviderCustom)
+	}
+	if f := sel.ForeignFilters(); len(f) > 0 {
+		return fmt.Errorf("%w: gluetun has server filters exitswitch does not manage (%s); they are ANDed with the country and would match no server, so remove them from gluetun's configuration",
+			ErrRefused, strings.Join(f, ", "))
+	}
+	return nil
+}
+
+// selectionApplied re-reads gluetun's selection after a PUT whose outcome is
+// unknown and reports whether it now equals loc. It uses a fresh short
+// deadline so it still answers when ctx was canceled.
+func (s *Service) selectionApplied(ctx context.Context, loc config.Location) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), selectionRecheckTimeout)
+	defer cancel()
+	sel, err := s.gl.Selection(ctx)
+	if err != nil {
+		s.log.Debug("could not re-read gluetun's selection after a failed update", "error", err)
+		return false
+	}
+	return loc.Matches(sel.Countries, sel.Cities)
+}
+
+const selectionRecheckTimeout = 5 * time.Second
+
+// persist writes id to the state file. A failure is logged, counted in
+// exitswitch_state_write_failures_total and shown in the status, but does not
+// fail the swap: gluetun has already switched.
 func (s *Service) persist(id string) {
 	path := s.cfg.Load().StateFile
 	if path == "" {
 		return
 	}
-	if err := state.Save(path, id); err != nil {
+	err := state.Save(path, id)
+	s.mu.Lock()
+	if err != nil {
+		s.stateErr = err.Error()
+	} else {
+		s.stateErr = ""
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.metrics.StateWriteFailures.Inc()
 		s.log.Error("could not persist the chosen location; it will not survive a restart", "location", id, "error", err)
 	}
 }
@@ -297,12 +391,27 @@ func (s *Service) setSwapping(v bool) {
 	s.mu.Unlock()
 }
 
+// setCurrent records loc as current and republishes the gauge. The gauge is
+// computed under s.mu from the config loaded inside the lock, so it cannot
+// interleave with a reload's republish and end up stale.
 func (s *Service) setCurrent(loc config.Location) {
-	s.mu.Lock()
 	l := loc
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.current = &l
-	s.mu.Unlock()
-	s.metrics.SetCurrentLocation(s.cfg.Load().IDs(), loc.ID)
+	s.metrics.SetCurrentLocation(s.cfg.Load().IDs(), l.ID)
+}
+
+// syncCurrentMetric republishes exitswitch_current_location for the running
+// config (after a reload).
+func (s *Service) syncCurrentMetric() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := ""
+	if s.current != nil {
+		cur = s.current.ID
+	}
+	s.metrics.SetCurrentLocation(s.cfg.Load().IDs(), cur)
 }
 
 func (s *Service) currentID() string {
@@ -329,18 +438,27 @@ func countryMatches(loc config.Location, country string) bool {
 }
 
 // restore waits for gluetun and applies the persisted (or default) location
-// if gluetun's current selection differs. It holds swapMu throughout, so
-// user swaps get ErrSwapInProgress until startup settles.
+// if gluetun's current selection differs. Start has already taken swapMu for
+// it; it is released when restore returns. While gluetun is unreachable user
+// swaps get ErrStartingUp; once it answers they get ErrSwapInProgress until
+// the restore settles.
 func (s *Service) restore(ctx context.Context) {
 	defer close(s.restored)
-	s.swapMu.Lock()
 	defer s.swapMu.Unlock()
-	s.setSwapping(true)
-	defer s.setSwapping(false)
+	defer func() {
+		s.mu.Lock()
+		s.startingUp, s.swapping = false, false
+		s.mu.Unlock()
+	}()
 
 	if !s.waitForGluetun(ctx) {
 		return
 	}
+	// gluetun answers: from now on user swaps get ErrSwapInProgress until
+	// the restore settles (swap sets swapping if it sends an update).
+	s.mu.Lock()
+	s.startingUp = false
+	s.mu.Unlock()
 	cfg := s.cfg.Load()
 	desired := s.desiredLocation(cfg)
 	log := s.log.With("location", desired.ID)
@@ -453,13 +571,14 @@ type StatusView struct {
 	City                string           `json:"city"`
 	ExitCountryMismatch bool             `json:"exitCountryMismatch"`
 	GluetunError        string           `json:"gluetunError,omitempty"`
+	StateError          string           `json:"stateError,omitempty"`
 	LastSwap            *SwapRecord      `json:"lastSwap"`
 }
 
 // Status gathers exitswitch's state plus live gluetun status and public IP.
 func (s *Service) Status(ctx context.Context, user string) StatusView {
 	s.mu.Lock()
-	v := StatusView{User: user, Swapping: s.swapping}
+	v := StatusView{User: user, Swapping: s.swapping, StateError: s.stateErr}
 	if s.current != nil {
 		l := *s.current
 		v.Location = &l

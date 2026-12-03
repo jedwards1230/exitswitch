@@ -29,6 +29,11 @@ type State struct {
 	Provider  string
 	Countries []string
 	Cities    []string
+	// Regions, Hostnames and Names are extra server filters reported by
+	// GET /v1/vpn/settings (exitswitch refuses to swap when any is set).
+	Regions   []string
+	Hostnames []string
+	Names     []string
 	// VPNStatus is reported by GET /v1/vpn/status.
 	VPNStatus string
 	// IP, Country and City are reported by GET /v1/publicip/ip.
@@ -41,8 +46,15 @@ type State struct {
 	// PutStatus and PutBody, when PutStatus is non-zero, fail the PUT.
 	PutStatus int
 	PutBody   string
-	// PutBlock, when non-nil, makes the PUT wait until it is closed.
+	// PutBlock, when non-nil, makes the PUT wait until it is closed, before
+	// applying anything.
 	PutBlock chan struct{}
+	// PutHang, when non-nil, makes the PUT apply the settings and then wait
+	// until it is closed before answering, like a gluetun whose response is
+	// lost after it switched.
+	PutHang chan struct{}
+	// StartingPolls is how many status GETs after a PUT report "starting".
+	StartingPolls int
 	// Down makes every route answer 503.
 	Down bool
 	// EmptyPolls is how many publicip GETs after a PUT report an empty IP
@@ -71,6 +83,7 @@ type Fake struct {
 	requests  []Request
 	pending   int // empty publicip polls left after the last PUT
 	stale     int // stale publicip polls left after the last PUT
+	starting  int // "starting" status polls left after the last PUT
 	staleIP   string
 	ipCounter int
 }
@@ -151,7 +164,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	// Like gluetun, route on the raw request URI so query strings break.
 	switch r.Method + " " + r.RequestURI {
 	case "GET /v1/vpn/status":
-		writeJSON(w, map[string]string{"status": st.VPNStatus})
+		f.serveStatus(w)
 	case "GET /v1/publicip/ip":
 		f.servePublicIP(w)
 	case "GET /v1/vpn/settings":
@@ -165,6 +178,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 				"name": st.Provider,
 				"server_selection": map[string]any{
 					"countries": st.Countries, "cities": st.Cities,
+					"regions": st.Regions, "hostnames": st.Hostnames, "names": st.Names,
 				},
 			},
 			"wireguard": map[string]any{"private_key": "fake-secret-private-key"},
@@ -174,6 +188,17 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "route "+r.RequestURI+" not supported", http.StatusBadRequest)
 	}
+}
+
+func (f *Fake) serveStatus(w http.ResponseWriter) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.starting > 0 {
+		f.starting--
+		writeJSON(w, map[string]string{"status": "starting"})
+		return
+	}
+	writeJSON(w, map[string]string{"status": f.st.VPNStatus})
 }
 
 func (f *Fake) servePublicIP(w http.ResponseWriter) {
@@ -216,18 +241,25 @@ func (f *Fake) servePut(w http.ResponseWriter, body []byte, st State) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	sel := patch.Provider.ServerSelection
+	outcome := f.apply(patch.Provider.ServerSelection.Countries, patch.Provider.ServerSelection.Cities)
+	if st.PutHang != nil {
+		<-st.PutHang
+	}
+	_, _ = io.WriteString(w, outcome)
+}
+
+// apply stores a new selection and simulates the VPN restart.
+func (f *Fake) apply(countries, cities []string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if sliceEqual(f.st.Countries, sel.Countries) && sliceEqual(f.st.Cities, sel.Cities) {
-		_, _ = io.WriteString(w, "settings left unchanged")
-		return
+	if sliceEqual(f.st.Countries, countries) && sliceEqual(f.st.Cities, cities) {
+		return "settings left unchanged"
 	}
-	if sel.Countries != nil {
-		f.st.Countries = sel.Countries
+	if countries != nil {
+		f.st.Countries = countries
 	}
-	if sel.Cities != nil {
-		f.st.Cities = sel.Cities
+	if cities != nil {
+		f.st.Cities = cities
 	}
 	f.st.VPNStatus = "running"
 	f.staleIP, f.stale = f.st.IP, f.st.StalePolls
@@ -246,7 +278,8 @@ func (f *Fake) servePut(w http.ResponseWriter, body []byte, st State) {
 		f.st.City = strings.Join(f.st.Cities, "")
 	}
 	f.pending = f.st.EmptyPolls
-	_, _ = io.WriteString(w, "running")
+	f.starting = f.st.StartingPolls
+	return "running"
 }
 
 func sliceEqual(a, b []string) bool {

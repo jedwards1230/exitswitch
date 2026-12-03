@@ -150,9 +150,42 @@ func TestAllowed(t *testing.T) {
 	if !c.Allowed("anyone") {
 		t.Error("an empty allow list must admit any login")
 	}
-	c.Auth.Allow = []string{"Alice"}
-	if !c.Allowed("alice") || c.Allowed("bob") {
-		t.Error("allow list must match case-insensitively and reject others")
+	c.Auth.Allow = []string{"Alice", "kate"}
+	tests := map[string]bool{
+		"alice":          true,
+		"ALICE":          true,
+		"Kate":           true,
+		"bob":            false,
+		"alice ":         false,
+		"\u212Aate":      false, // Kelvin sign folds to "k" under Unicode rules
+		"\u212A" + "ATE": false,
+	}
+	for login, want := range tests {
+		if got := c.Allowed(login); got != want {
+			t.Errorf("Allowed(%q) = %v, want %v", login, got, want)
+		}
+	}
+}
+
+func TestHostIsLoopback(t *testing.T) {
+	tests := map[string]bool{
+		"127.0.0.1:8080":             true,
+		"127.0.0.1":                  true,
+		"localhost:8080":             true,
+		"localhost":                  true,
+		"[::1]:8080":                 true,
+		"[::1]":                      true,
+		"":                           false,
+		"rebind.attacker.example":    false,
+		"attacker.example:8080":      false,
+		"localhost.attacker.example": false,
+		"0.0.0.0:8080":               false,
+		"10.0.0.5":                   false,
+	}
+	for host, want := range tests {
+		if got := HostIsLoopback(host); got != want {
+			t.Errorf("HostIsLoopback(%q) = %v, want %v", host, got, want)
+		}
 	}
 }
 

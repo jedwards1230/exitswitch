@@ -77,6 +77,8 @@ type harnessOpts struct {
 	yaml   func(gluetunURL, state string) string // overrides the config text
 	setup  func(*gluetuntest.Fake)
 	state  string // initial state file content, if non-empty
+	// putTimeout overrides the gluetun client's PUT timeout (default 2s).
+	putTimeout time.Duration
 }
 
 func newHarness(t *testing.T, o harnessOpts) *harness {
@@ -108,7 +110,11 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	}
 	log := slog.New(slog.NewJSONHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	h.metrics = metrics.New()
-	gl := gluetun.New(cfg.Gluetun.URL, o.apiKey, gluetun.WithTimeouts(time.Second, 2*time.Second))
+	putTimeout := o.putTimeout
+	if putTimeout == 0 {
+		putTimeout = 2 * time.Second
+	}
+	gl := gluetun.New(cfg.Gluetun.URL, o.apiKey, gluetun.WithTimeouts(time.Second, putTimeout))
 	h.svc = NewService(cfg, h.cfgPath, sum, gl, h.metrics, log, fastTimings)
 	h.srv = httptest.NewServer(h.svc.Handler())
 	h.ops = httptest.NewServer(h.svc.OpsHandler())

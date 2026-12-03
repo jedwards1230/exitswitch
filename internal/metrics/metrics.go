@@ -4,6 +4,7 @@ package metrics
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -24,11 +25,15 @@ var Results = []string{ResultSuccess, ResultGluetunError, ResultTimeout, ResultR
 
 // Metrics holds the registry and the exitswitch collectors.
 type Metrics struct {
-	Registry         *prometheus.Registry
-	CurrentLocation  *prometheus.GaugeVec
-	Swaps            *prometheus.CounterVec
-	ReloadFailures   prometheus.Counter
-	GluetunReachable prometheus.Gauge
+	Registry           *prometheus.Registry
+	CurrentLocation    *prometheus.GaugeVec
+	Swaps              *prometheus.CounterVec
+	ReloadFailures     prometheus.Counter
+	StateWriteFailures prometheus.Counter
+	GluetunReachable   prometheus.Gauge
+
+	currentMu    sync.Mutex      // serializes SetCurrentLocation
+	currentKnown map[string]bool // location label values currently exported
 }
 
 // New builds the metrics on a fresh registry, with Go and process collectors.
@@ -47,13 +52,17 @@ func New() *Metrics {
 			Name: "exitswitch_config_reload_failures_total",
 			Help: "Config reloads rejected because the new file was unreadable or invalid.",
 		}),
+		StateWriteFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "exitswitch_state_write_failures_total",
+			Help: "Failed writes of the state file after gluetun accepted a swap.",
+		}),
 		GluetunReachable: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "exitswitch_gluetun_reachable",
 			Help: "1 if the last probe of gluetun's control server succeeded, else 0.",
 		}),
 	}
 	m.Registry.MustRegister(
-		m.CurrentLocation, m.Swaps, m.ReloadFailures, m.GluetunReachable,
+		m.CurrentLocation, m.Swaps, m.ReloadFailures, m.StateWriteFailures, m.GluetunReachable,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -65,14 +74,32 @@ func New() *Metrics {
 
 // SetCurrentLocation sets current to 1 and every other id to 0. Series for
 // ids no longer configured are removed. current may be empty (unknown).
+// Calls are serialized and never reset the whole vector, so a scrape cannot
+// observe an empty gauge mid-update.
 func (m *Metrics) SetCurrentLocation(ids []string, current string) {
-	m.CurrentLocation.Reset()
+	m.currentMu.Lock()
+	defer m.currentMu.Unlock()
+	want := make(map[string]bool, len(ids)+1)
 	for _, id := range ids {
-		m.CurrentLocation.WithLabelValues(id).Set(0)
+		want[id] = true
+	}
+	if current != "" {
+		want[current] = true
+	}
+	for id := range m.currentKnown {
+		if !want[id] {
+			m.CurrentLocation.DeleteLabelValues(id)
+		}
+	}
+	for id := range want {
+		if id != current {
+			m.CurrentLocation.WithLabelValues(id).Set(0)
+		}
 	}
 	if current != "" {
 		m.CurrentLocation.WithLabelValues(current).Set(1)
 	}
+	m.currentKnown = want
 }
 
 // Handler serves the registry in the Prometheus exposition format.

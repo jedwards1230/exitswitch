@@ -68,10 +68,14 @@ func WithTimeouts(get, put time.Duration) Option {
 // "http://127.0.0.1:8000"). When apiKey is non-empty it is sent as the
 // X-API-Key header on every request.
 func New(baseURL, apiKey string, opts ...Option) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Never route through an environment proxy: the API key must only ever
+	// reach gluetun itself.
+	tr.Proxy = nil
 	c := &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		apiKey:     apiKey,
-		http:       &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()},
+		http:       &http.Client{Transport: tr},
 		getTimeout: defaultGetTimeout,
 		putTimeout: defaultPutTimeout,
 	}
@@ -107,10 +111,36 @@ type PublicIP struct {
 }
 
 // Selection is the minimal view of gluetun's VPN settings exitswitch reads.
+// None of these fields carry credentials.
 type Selection struct {
 	Provider  string
 	Countries []string
 	Cities    []string
+	// Filters exitswitch does not manage. gluetun ANDs them with the
+	// countries, so a non-empty one makes a country switch match no server.
+	Regions   []string
+	Hostnames []string
+	Names     []string
+	Numbers   []uint16
+}
+
+// ForeignFilters names the non-empty server filters exitswitch does not
+// manage, in a stable order.
+func (s Selection) ForeignFilters() []string {
+	var out []string
+	if len(s.Regions) > 0 {
+		out = append(out, "regions")
+	}
+	if len(s.Hostnames) > 0 {
+		out = append(out, "hostnames")
+	}
+	if len(s.Names) > 0 {
+		out = append(out, "names")
+	}
+	if len(s.Numbers) > 0 {
+		out = append(out, "numbers")
+	}
+	return out
 }
 
 // Status returns the VPN loop status ("running", "stopped", "crashed", ...).
@@ -135,7 +165,7 @@ func (c *Client) PublicIP(ctx context.Context) (PublicIP, error) {
 }
 
 // Selection reads GET /v1/vpn/settings and keeps only the provider name and
-// the countries/cities of the server selection. That response also carries
+// the location filters of the server selection. That response also carries
 // VPN credentials, so nothing else is decoded, retained or logged, and error
 // bodies from this route are dropped.
 func (c *Client) Selection(ctx context.Context) (Selection, error) {
@@ -145,16 +175,25 @@ func (c *Client) Selection(ctx context.Context) (Selection, error) {
 			ServerSelection struct {
 				Countries []string `json:"countries"`
 				Cities    []string `json:"cities"`
+				Regions   []string `json:"regions"`
+				Hostnames []string `json:"hostnames"`
+				Names     []string `json:"names"`
+				Numbers   []uint16 `json:"numbers"`
 			} `json:"server_selection"`
 		} `json:"provider"`
 	}
 	if err := c.getJSON(ctx, PathVPNSettings, &out, false); err != nil {
 		return Selection{}, err
 	}
+	ss := out.Provider.ServerSelection
 	return Selection{
 		Provider:  out.Provider.Name,
-		Countries: out.Provider.ServerSelection.Countries,
-		Cities:    out.Provider.ServerSelection.Cities,
+		Countries: ss.Countries,
+		Cities:    ss.Cities,
+		Regions:   ss.Regions,
+		Hostnames: ss.Hostnames,
+		Names:     ss.Names,
+		Numbers:   ss.Numbers,
 	}, nil
 }
 

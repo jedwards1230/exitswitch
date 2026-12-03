@@ -78,11 +78,12 @@ func Run(ctx context.Context, opts Options) error {
 		IdleTimeout:  60 * time.Second,
 	}
 	servers = append(servers, srv)
+	// Start takes the swap lock for the startup restore before the control
+	// listener serves its first request.
+	svc.Start()
 	go serve(srv, ln, errCh)
 	log.Info("exitswitch started", "version", opts.Version, "addr", ln.Addr().String(),
 		"gluetun", cfg.Gluetun.URL, "identityHeader", cfg.Auth.IdentityHeader, "locations", len(cfg.Locations))
-
-	svc.Start()
 
 	select {
 	case <-ctx.Done():

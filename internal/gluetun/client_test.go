@@ -157,6 +157,26 @@ func TestSelectionReadsOnlyTheServerSelection(t *testing.T) {
 	if sel.Provider != "examplevpn" || len(sel.Countries) != 1 || sel.Countries[0] != "Japan" || sel.Cities[0] != "Tokyo" {
 		t.Errorf("Selection = %+v", sel)
 	}
+	if got := sel.ForeignFilters(); len(got) != 1 || got[0] != "hostnames" {
+		t.Errorf("ForeignFilters = %v, want [hostnames]", got)
+	}
+}
+
+func TestForeignFilters(t *testing.T) {
+	if got := (Selection{Countries: []string{"Japan"}, Cities: []string{}}).ForeignFilters(); got != nil {
+		t.Errorf("countries and cities only: %v, want none", got)
+	}
+	all := Selection{Regions: []string{"r"}, Hostnames: []string{"h"}, Names: []string{"n"}, Numbers: []uint16{1}}
+	if got := all.ForeignFilters(); strings.Join(got, ",") != "regions,hostnames,names,numbers" {
+		t.Errorf("ForeignFilters = %v", got)
+	}
+}
+
+func TestClientIgnoresEnvironmentProxy(t *testing.T) {
+	tr, ok := New("http://127.0.0.1:8000", "k").http.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Error("the gluetun transport must not use a proxy, so X-API-Key only reaches gluetun")
+	}
 }
 
 func TestSelectionErrorHidesBody(t *testing.T) {

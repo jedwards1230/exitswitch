@@ -273,17 +273,50 @@ func (c *Config) IDs() []string {
 	return ids
 }
 
-// Allowed reports whether login may use the UI and API.
+// Allowed reports whether login may use the UI and API. Matching is
+// ASCII-only case-insensitive: Unicode case folding would let lookalike
+// characters (such as the Kelvin sign for "k") match an allowed login.
 func (c *Config) Allowed(login string) bool {
 	if len(c.Auth.Allow) == 0 {
 		return true
 	}
 	for _, a := range c.Auth.Allow {
-		if strings.EqualFold(a, login) {
+		if asciiEqualFold(a, login) {
 			return true
 		}
 	}
 	return false
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if asciiLower(a[i]) != asciiLower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// HostIsLoopback reports whether an HTTP Host value ("host" or "host:port")
+// names a loopback IP literal or localhost.
+func HostIsLoopback(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	return IsLoopback(net.JoinHostPort(host, "0"))
 }
 
 // Matches reports whether gluetun's current server selection equals this

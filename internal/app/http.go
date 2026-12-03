@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/jedwards1230/exitswitch/internal/config"
 )
 
 //go:embed templates/*.html
@@ -79,6 +81,14 @@ func (s *Service) authenticate(next http.Handler) http.Handler {
 		cfg := s.cfg.Load()
 		header := cfg.Auth.IdentityHeader
 		if header == "" {
+			// No identity header means a loopback-only listen. Also require a
+			// loopback Host so a DNS-rebinding page cannot reach the API
+			// through the victim's browser.
+			if !config.HostIsLoopback(r.Host) {
+				s.log.Warn("request rejected: non-loopback Host without an identity header", "path", r.URL.Path)
+				s.forbidden(w, r, "host not allowed")
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -155,6 +165,8 @@ func (s *Service) handleSelect(w http.ResponseWriter, r *http.Request) {
 			s.renderPage(w, r, http.StatusNotFound, "Unknown location.")
 		case errors.Is(err, ErrSwapInProgress):
 			s.renderPage(w, r, http.StatusConflict, "A swap is already in progress. Try again when it finishes.")
+		case errors.Is(err, ErrStartingUp):
+			s.renderPage(w, r, http.StatusServiceUnavailable, "exitswitch is starting up and waiting for gluetun. Try again shortly.")
 		default:
 			s.renderPage(w, r, http.StatusServiceUnavailable, "exitswitch is shutting down.")
 		}
@@ -207,7 +219,10 @@ func (s *Service) handlePutLocation(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "unknown location id")
 		case errors.Is(err, ErrSwapInProgress):
 			writeJSONError(w, http.StatusConflict, err.Error())
-		default:
+		case errors.Is(err, ErrStartingUp):
+			w.Header().Set("Retry-After", "5")
+			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		default: // ErrShuttingDown
 			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 		}
 		return

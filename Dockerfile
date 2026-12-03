@@ -32,9 +32,11 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 COPY --from=builder /out/exitswitch /exitswitch
-# Default stateFile directory, owned by the nonroot user so persistence works
-# without a volume. Mount a volume here to keep the last location across
-# container restarts.
+# Default stateFile directory, owned by the nonroot user. Without a volume the
+# state lives in the container's writable layer and is lost when the container
+# is recreated, and with a read-only root filesystem (as in Kubernetes) it is
+# not writable at all. Mount an emptyDir (survives container restarts) or a
+# PersistentVolumeClaim (survives pod deletion) here, with fsGroup 65532.
 COPY --from=builder --chown=65532:65532 /out/state /var/lib/exitswitch
 
 USER 65532:65532

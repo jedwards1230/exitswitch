@@ -61,7 +61,7 @@ func (s *Service) reloadOnce() bool {
 	}
 	effective := next.WithRestartFieldsFrom(running)
 	s.cfg.Store(effective)
-	s.metrics.SetCurrentLocation(effective.IDs(), s.currentID())
+	s.syncCurrentMetric()
 	s.log.Info("config reloaded", "path", s.configPath, "locations", len(effective.Locations), "default", effective.Default)
 	return true
 }

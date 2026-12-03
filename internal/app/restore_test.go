@@ -117,8 +117,16 @@ func TestRestoreWaitsForGluetunAndBlocksSwaps(t *testing.T) {
 		return strings.Count(h.logs.String(), `"msg":"waiting for gluetun"`) >= 2
 	})
 
-	if resp, _ := h.putLocation(t, "ca"); resp.StatusCode != http.StatusConflict {
-		t.Errorf("swap during the startup restore = %d, want 409", resp.StatusCode)
+	resp, body := h.putLocation(t, "ca")
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "starting up") || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("swap while waiting for gluetun = %d %q, want 503 starting up with Retry-After", resp.StatusCode, body)
+	}
+	if st := h.svc.Status(t.Context(), ""); st.Swapping {
+		t.Error("status reports a swap in progress while the restore is only waiting for gluetun")
+	}
+	_, page := h.do(t, h.request(t, http.MethodGet, "/", ""))
+	if strings.Contains(page, `http-equiv="refresh"`) {
+		t.Error("the page auto-refreshes while no swap is running")
 	}
 	if code, _ := h.opsGet(t, "/readyz"); code != http.StatusServiceUnavailable {
 		t.Errorf("readyz while gluetun is down = %d, want 503", code)
