@@ -81,6 +81,10 @@ and any affected docs in the same PR. In particular:
 - Open the PR against `main`, as a draft while you iterate.
 - Every PR runs CI; the final `CI` job passes only when every other job did, and is the
   check to wait for.
+- An automated code review runs on each PR; address and resolve its threads like any
+  other review. It skips draft PRs, so mark the PR ready for review once CI is green. A
+  review with blocking findings files a "changes requested" review; push the fixes and
+  resolve the threads, and the next clean review dismisses it.
 - Resolve **all** review threads before the PR is merged.
 - A PR can be merged once CI is green and all review threads are resolved.
 
