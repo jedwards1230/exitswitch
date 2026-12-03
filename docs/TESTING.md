@@ -5,48 +5,36 @@ All tests are hermetic: gluetun is replaced by an in-process fake
 timings are shortened (a 2 s swap timeout, 5 ms polling), so the whole suite
 runs in a few seconds and needs no network, VPN or container runtime.
 
-## Running the gates
+## Running the tests
 
-With a local Go toolchain (the version in `go.mod`):
+The gates CI runs (tests, vet, lint, tidy, cross-compile, image build) and the exact
+commands are in [CONTRIBUTING.md](../CONTRIBUTING.md). For the tests alone:
 
 ```bash
-go vet ./...
 go test -race ./...
-gofmt -l .            # must print nothing
-go mod tidy && git diff --exit-code go.mod go.sum
-golangci-lint run ./...
 ```
 
-Without a local toolchain, run the same commands in the official images. Mount
-a module and build cache so repeated runs are fast, and run as your own user so
-nothing in the tree ends up root-owned:
-
-```bash
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/src -w /src \
-  -v exitswitch-gomod:/tmp/gomod -v exitswitch-gocache:/tmp/gocache \
-  -e GOMODCACHE=/tmp/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
-  golang:1.26.11 sh -c 'go vet ./... && go test -race ./... && gofmt -l .'
-
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/app -w /app \
-  -v exitswitch-gomod:/tmp/gomod -v exitswitch-gocache:/tmp/gocache \
-  -e GOMODCACHE=/tmp/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
-  -e GOLANGCI_LINT_CACHE=/tmp/gocache/lint \
-  golangci/golangci-lint:v2.14.0 golangci-lint run ./...
-```
-
-The non-alpine `golang` image ships gcc, which `-race` needs. The named volumes
-must be writable by your uid; on a fresh machine create them once with
-`docker run --rm -v exitswitch-gomod:/a -v exitswitch-gocache:/b busybox chown -R "$(id -u):$(id -g)" /a /b`.
-
-Cross-compile check for both release architectures:
-
-```bash
-for arch in amd64 arm64; do
-  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o /dev/null ./cmd/exitswitch
-done
-```
+Any Go 1.26 toolchain works. `-race` needs cgo and a C compiler on the host.
 
 Run one test with `go test -race -run 'TestSwapHappyPath' ./internal/app`.
+
+## Verifying by hand
+
+Without gluetun, the binary still starts and serves everything that does not need
+it. With the example config (the state file path need not exist; a missing state
+file falls back to `default`):
+
+```bash
+go run ./cmd/exitswitch --config examples/config.yaml &
+curl -s localhost:9090/healthz                       # ok
+curl -s -o /dev/null -w '%{http_code}\n' localhost:9090/readyz   # 503: no gluetun
+curl -s localhost:8080/api/v1/locations              # 403: no identity header
+curl -s -H 'Tailscale-User-Login: alice' localhost:8080/api/v1/locations
+curl -s -H 'Tailscale-User-Login: alice' localhost:8080/api/v1/status   # gluetunError set
+```
+
+A swap needs a real gluetun with a VPN account; until its control server answers,
+`PUT /api/v1/location` returns 409 because the startup restore is still waiting.
 
 ## The fake gluetun
 

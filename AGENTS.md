@@ -12,9 +12,9 @@ serve`), and it trusts that proxy's identity header, so the design keeps the con
 surface on loopback and treats every request value as untrusted.
 
 - [docs/CONTRACT.md](docs/CONTRACT.md): the external contract (config keys, endpoints,
-  status codes, metrics, gluetun calls). Read it before changing behavior.
-- [docs/TESTING.md](docs/TESTING.md): test layers, the fake gluetun, and which tests
-  enforce each invariant below.
+  status codes, JSON shapes, metrics, gluetun calls, startup and reload). Read it before
+  changing behavior; it names the test that enforces each rule.
+- [docs/TESTING.md](docs/TESTING.md): the fake gluetun and what each test file covers.
 - [examples/config.yaml](examples/config.yaml): a commented config; keep it valid.
 - Package depth: the doc comment at the top of each package.
 
@@ -35,45 +35,60 @@ go run ./cmd/exitswitch --version
 1. **Only config ids reach gluetun.** A request selects a location by `id`; the
    countries and cities sent to gluetun come from the config entry, never from request
    input. Unknown ids are rejected before any gluetun call.
-2. **Partial settings body.** The swap sends gluetun a settings update containing only
-   server-selection countries and cities (cities explicitly cleared when empty). Never
-   read gluetun's full settings and write them back: that round-trips provider
-   credentials and clobbers settings exitswitch does not own.
+2. **Partial settings, minimal reads.** The swap PUT carries only server-selection
+   countries and cities. Never write back gluetun's full settings: that round-trips
+   provider credentials and clobbers settings exitswitch does not own. Reads of
+   `GET /v1/vpn/settings` decode only the provider name and selection, and neither that
+   body nor its error body is ever logged.
 3. **Persist only after gluetun accepts.** `stateFile` is written (atomically) only once
    gluetun has accepted the settings request, so a failed swap never becomes the
    location restored at the next start.
-4. **One swap at a time.** A swap holds a mutex; a concurrent request gets `409`, it
-   never queues behind the running swap.
-5. **Reload never changes listeners.** Hot reload applies `locations`, `default` and
-   `auth.allow` only. `listen`, `opsListen`, `gluetun.url` and `stateFile` changes are
-   logged as "restart required" and ignored; an invalid config keeps the old one.
+4. **One swap at a time.** A swap (and the startup restore) holds a mutex taken with
+   `TryLock`; a concurrent request gets `409`, it never queues.
+5. **Reload never changes listeners or identity.** Hot reload applies `locations`,
+   `default` and `auth.allow` only. `listen`, `opsListen`, `gluetun.url`, `stateFile`
+   and `auth.identityHeader` changes are logged as "restart required" and ignored; an
+   invalid config keeps the old one.
 6. **No identity header, no public listener.** With `auth.identityHeader` empty the
    process refuses to start unless `listen` is loopback. With it set, every request on
-   `listen` must carry it (and match `auth.allow` when non-empty), and state-changing
-   requests must also pass the cross-site check.
+   `listen` must carry exactly one non-empty value (matching `auth.allow` when
+   non-empty), and state-changing requests must also pass the cross-site check.
 7. **`opsListen` serves only `/healthz`, `/readyz` and `/metrics`.** No control route
    and no unauthenticated page is ever mounted there.
 
 ## Gotchas
 
-- **File-change notifications miss ConfigMap updates.** Kubernetes swaps a `..data`
-  symlink rather than writing the file, so a watch on the file never fires. Reload
-  polls (mtime/content hash, ~10s); a test that edits the config must wait for a poll,
-  not an event. In a cluster, the kubelet adds up to a minute before the file changes.
-- **Status "running" is not "swapped".** gluetun reports the VPN running again before
-  its public-IP lookup refreshes, so the old IP can be served for a while. A swap
-  succeeds only on running *and* a public IP different from the one before the swap.
+- **gluetun's `running` is not "tunnel up".** It means the VPN process started without
+  an error for 100 ms. Tunnel-up work happens afterwards: `public_ip` is cleared to `""`
+  when the VPN stops and refilled only once the new tunnel is up. A swap succeeds on
+  `running` plus a non-empty IP that differs from the pre-swap one or was seen empty
+  since the PUT; checking `running` alone reports success with the old exit.
+- **`"cities": []` and an absent `cities` are not the same.** gluetun's patch keeps a
+  list that is absent or `null` and clears one sent as `[]`. An `omitempty` on the PUT
+  body silently keeps the previous city (CONTRACT.md §7.1).
+- **Never put a query string on a gluetun URL.** gluetun's v1 handlers route on the raw
+  request URI, so `?api_key=...` passes auth and then fails with 400. The key goes in
+  `X-API-Key`; paths are exact, and a trailing slash is a 404.
+- **gluetun answers 401, not 403, for a route its auth config does not grant the key.**
+  A 401 on `GET /v1/vpn/status` keeps `/readyz` at 503; a 401 on `GET /v1/vpn/settings`
+  is tolerated (the check it feeds is skipped). Defining any gluetun role also removes
+  its built-in public role, so unauthenticated reads start failing too.
+- **Reload polls a content hash.** Kubernetes updates a ConfigMap by swapping a `..data`
+  symlink, which file-change watches miss and which can keep mtimes, so reload hashes
+  the content every ~10 s. A test that edits the config must wait for a poll, not an
+  event; in a cluster the kubelet adds up to a minute before the file changes.
+- **Startup holds the swap lock.** Until gluetun answers and the restore settles, user
+  swaps get 409 and the page shows a swap in progress. Tests that swap must first wait
+  for the restore (the harness's `waitRestored`).
 - **The proxy is the authentication.** exitswitch never verifies who sent the identity
   header; anything that can reach `listen` directly can forge it. That is why a
   non-loopback `listen` without the header is refused, not merely warned about.
 - **`tailscale serve` omits identity headers for tagged devices.** Requests from tagged
-  nodes arrive without `Tailscale-User-Login` and get `403`; that is expected.
+  nodes (and Funnel) arrive without `Tailscale-User-Login` and get `403`; that is
+  expected.
 - **gluetun's firewall filters the whole pod.** Sidecars share gluetun's network
   namespace, so kubelet probes need `FIREWALL_INPUT_PORTS` and in-cluster destinations
   need `FIREWALL_OUTBOUND_SUBNETS`; loopback traffic is unaffected.
-- **A gluetun `401`/`403` is a role problem.** gluetun's control server only answers
-  routes its auth config grants to the caller's API key; check the role's routes
-  before suspecting exitswitch.
 - **The version is stamped into `main.version`.** The Dockerfile and release workflow
   set it with `-ldflags -X main.version=...`; renaming or moving that variable silently
   leaves every build reporting `dev`. CI's smoke test catches it via `--version`.

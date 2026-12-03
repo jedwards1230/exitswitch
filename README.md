@@ -18,15 +18,20 @@ up with a new public IP, and remembers the choice across restarts.
 exitswitch talks only to gluetun's HTTP control server at `gluetun.url`:
 
 1. A swap request names a location **id** from the config. Nothing else from the request
-   reaches gluetun: the countries and cities sent come from the config entry.
-2. exitswitch sends gluetun a partial VPN settings update that sets only the
-   server-selection countries (and cities, cleared when the location has none). gluetun
-   then reconnects.
-3. It polls gluetun's VPN status and public IP until the tunnel is running with a new IP,
-   or a timeout passes, and reports success or failure.
-4. Once gluetun accepted the change, the location id is written to `stateFile`. On the
-   next start exitswitch waits for gluetun and re-applies that location (or `default`
-   when there is no state, or the saved id is no longer in the config).
+   reaches gluetun: the countries and cities sent come from the config entry. An unknown
+   id is rejected before any gluetun call.
+2. If gluetun lets it read the VPN settings, exitswitch checks the provider first and
+   refuses to swap when it is gluetun's `custom` provider, which has no server list.
+3. exitswitch sends gluetun a partial VPN settings update that sets only the
+   server-selection countries and cities (cities cleared when the location has none).
+   gluetun stops the VPN and starts it again with a server picked from those filters.
+4. It polls gluetun's VPN status and public IP until the VPN is `running` with a public
+   IP that is new (or reappeared after gluetun cleared it during the restart), or until
+   90 seconds pass, and reports success or failure.
+5. Once gluetun has accepted the change, the location id is written to `stateFile`. On
+   the next start exitswitch waits for gluetun and re-applies that location (or
+   `default` when there is no saved state or the saved id is no longer configured),
+   skipping the update when gluetun already uses it.
 
 Only one swap runs at a time; a second request during a swap gets `409 Conflict`.
 
@@ -98,16 +103,31 @@ locations:
 ```
 
 Country and city names must be spelled the way gluetun's server list spells them for
-your VPN provider.
+your VPN provider (gluetun compares them case-insensitively). A name gluetun does not
+know makes the swap fail with gluetun's error, which lists the valid choices.
+
+Validation is strict, and an invalid file stops exitswitch from starting:
+
+- Unknown keys are errors, so a typo cannot silently disable a setting.
+- `listen` is required. `opsListen` is optional but must differ from `listen`.
+- `gluetun.url` defaults to `http://127.0.0.1:8000`; it must be `http` or `https` with a
+  host and no credentials, query or fragment. A trailing `/` is trimmed.
+- Location ids match `^[a-z0-9][a-z0-9-]{0,31}$` and are unique; `label` defaults to the
+  id; every location needs at least one country; `default` must be a configured id.
+- `auth.allow` entries are matched case-insensitively.
+- The file must be a regular file (a symlink to one is fine) of at most 1 MiB.
+
+The full field reference is in [`docs/CONTRACT.md`](docs/CONTRACT.md) §2.
 
 ### Hot reload
 
-exitswitch polls the config file about every 10 seconds (it does not rely on file-change
-notifications, which miss the symlink swap Kubernetes uses to update a mounted
-ConfigMap). `locations`, `default` and `auth.allow` take effect without a restart. An
-invalid new config is rejected: the previous config stays active, an error is logged and
-`exitswitch_config_reload_failures_total` increases. Changes to `listen`, `opsListen`,
-`gluetun.url` or `stateFile` are logged as "restart required" and ignored until then.
+exitswitch re-reads the config file about every 10 seconds and compares a hash of its
+content (it does not rely on file-change notifications, which miss the symlink swap
+Kubernetes uses to update a mounted ConfigMap). `locations`, `default` and `auth.allow`
+take effect without a restart. An invalid new config is rejected: the previous config
+stays active, an error is logged and `exitswitch_config_reload_failures_total` increases.
+Changes to `listen`, `opsListen`, `gluetun.url`, `stateFile` or `auth.identityHeader`
+are logged as "restart required" and ignored until then. A reload never triggers a swap.
 
 ### Environment variables and flags
 
@@ -117,9 +137,19 @@ invalid new config is rejected: the previous config stays active, an error is lo
 | `EXITSWITCH_GLUETUN_APIKEY` | unset | API key for gluetun's control server; when set it is sent on every gluetun request. |
 | `--version` | | Print the version and exit. |
 
-<!-- GLUETUN-AUTH: begin (API key header; owner to verify against gluetun) -->
 The key is sent in the `X-API-Key` header, which gluetun's `apikey` auth method reads.
-<!-- GLUETUN-AUTH: end -->
+exitswitch never uses gluetun's `?api_key=` query form: gluetun's v1 routes match on the
+raw request URI, so a query string makes them fail. Which routes the key may call is set
+in gluetun's auth config; see [Preparing gluetun](#preparing-gluetun).
+
+### Startup
+
+1. The config is loaded and validated; any error exits with status 1.
+2. The ops listener starts first, then the UI/API listener, so `/healthz` answers even
+   while gluetun is down. `/readyz` stays `503` until gluetun's control server answers.
+3. In the background exitswitch waits for gluetun (backoff from 1 to 30 seconds), then
+   restores the saved or default location. Until that settles, user swaps get `409`
+   and the page shows a swap in progress.
 
 ## Endpoints
 
@@ -131,27 +161,33 @@ On `listen` (all require the identity header when `auth.identityHeader` is set):
 | `POST /select` | Form submit with field `id`; swaps to that location. |
 | `GET /api/v1/status` | Current location, VPN status and public IP as JSON. |
 | `GET /api/v1/locations` | The configured locations as JSON. |
-| `PUT /api/v1/location` | Body `{"id":"nl"}` with `Content-Type: application/json`; swaps to that location. |
+| `PUT /api/v1/location` | Body `{"id":"nl"}` with `Content-Type: application/json`; swaps to that location and answers when the swap has finished. |
+
+`PUT /api/v1/location` answers `200` with the status object on success, `404` for an
+unknown id, `409` while another swap or the startup restore runs, `415` without a JSON
+`Content-Type`, `502` when gluetun rejects the update (or uses the `custom` provider),
+`503` while exitswitch shuts down and `504` when the tunnel does not come back within
+90 seconds. A missing or disallowed identity, or a cross-site swap request, gets `403`.
 
 On `opsListen` only:
 
 | Path | Meaning |
 |---|---|
-| `GET /healthz` | The process is alive. |
-| `GET /readyz` | The config is loaded and gluetun is reachable. |
+| `GET /healthz` | The process is serving HTTP. |
+| `GET /readyz` | The config is loaded and the last probe of gluetun (every 15 s) succeeded. A `401` from gluetun counts as unreachable. |
 | `GET /metrics` | Prometheus metrics. |
 
-Exact request and response shapes and status codes are specified in
-[`docs/CONTRACT.md`](docs/CONTRACT.md).
+The JSON shapes of the status and locations responses, and every status code, are
+specified in [`docs/CONTRACT.md`](docs/CONTRACT.md) §5 and §6.
 
 ### Metrics
 
 | Metric | Type | Meaning |
 |---|---|---|
 | `exitswitch_current_location{location}` | gauge | 1 for the active location id, 0 for the others. |
-| `exitswitch_swaps_total{result}` | counter | Swaps attempted, by result. |
+| `exitswitch_swaps_total{result}` | counter | Swaps attempted (including the startup restore when it sends an update), by `result`: `success`, `gluetun_error`, `timeout`, `refused` (custom provider) or `canceled` (shutdown). |
 | `exitswitch_config_reload_failures_total` | counter | Config reloads rejected as invalid. |
-| `exitswitch_gluetun_reachable` | gauge | 1 when the last call to gluetun succeeded. |
+| `exitswitch_gluetun_reachable` | gauge | 1 when the last probe of gluetun succeeded. |
 
 ## Security model
 
@@ -160,18 +196,83 @@ Exact request and response shapes and status codes are specified in
   loopback and let a reverse proxy that authenticates users and sets the header (for
   example `tailscale serve`, or an OAuth proxy) be the only way in. exitswitch refuses to
   start with a non-loopback `listen` and no `identityHeader`.
-- **Restrict who may swap** with `auth.allow`. `tailscale serve` sets
-  `Tailscale-User-Login` only for requests from user-owned devices; requests from tagged
-  devices arrive without it and are rejected.
+- **The proxy must overwrite the header.** exitswitch accepts exactly one non-empty value
+  and trusts it as given, so the proxy must delete any client-supplied copy before
+  setting its own. `tailscale serve` does: it deletes incoming `Tailscale-User-*` headers
+  on every proxied request and sets `Tailscale-User-Login` only for requests from
+  user-owned devices. Requests from tagged devices (and Funnel requests) arrive without
+  it and get `403`. Check the same property before putting any other proxy in front.
+- **Restrict who may swap** with `auth.allow` (case-insensitive logins).
 - **Cross-site requests are rejected.** State-changing requests (`POST /select`,
   `PUT /api/v1/location`) must be same-origin (`Sec-Fetch-Site` / `Origin` checked
   against `Host`), and the JSON API requires `Content-Type: application/json`, so another
   site cannot trigger a swap from a logged-in browser.
 - **Only configured locations reach gluetun.** Requests select a location by id; unknown
   ids are rejected.
-- **Give exitswitch its own gluetun role** that allows only the routes it calls, with its
-  own API key.
+- **Give exitswitch its own gluetun role** with its own API key and only the routes it
+  calls (see below). `GET /v1/vpn/settings` returns gluetun's VPN credentials to whoever
+  holds the key; exitswitch decodes only the provider name and server selection from it
+  and never logs the body, but grant that route only if you want what it enables.
 - `opsListen` exposes no control surface and no location data beyond the metrics above.
+
+## Preparing gluetun
+
+exitswitch needs gluetun's control server and a role that lets its API key call these
+routes (checked against gluetun v3.41.3):
+
+| Route | Needed | Used for |
+|---|---|---|
+| `GET /v1/vpn/status` | yes | readiness probe and waiting for the tunnel |
+| `GET /v1/publicip/ip` | yes | waiting for the new exit IP; the page and status |
+| `PUT /v1/vpn/settings` | yes | the swap |
+| `GET /v1/vpn/settings` | optional | at startup, skipping the update when gluetun already uses the restored location; before each swap, refusing the `custom` provider |
+
+Without `GET /v1/vpn/settings`, the startup restore applies the saved location
+unconditionally, so gluetun may reconnect at each exitswitch restart even when nothing
+changed, and the custom-provider check is skipped, so a swap on that provider fails
+with gluetun's validation error instead. With it, the key can read
+the VPN credentials, as noted above.
+
+gluetun reads roles from a TOML file at `HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH`
+(default `/gluetun/auth/config.toml`; gluetun lowercases this value, so keep the path
+lowercase):
+
+```toml
+[[roles]]
+name = "exitswitch"
+auth = "apikey"
+apikey = "<a-long-random-key>"
+routes = [
+  "GET /v1/vpn/status",
+  "GET /v1/publicip/ip",
+  "PUT /v1/vpn/settings",
+  "GET /v1/vpn/settings", # optional, see above
+]
+
+# Defining any role removes gluetun's built-in public role, so every route not
+# granted above now answers 401 to everyone. If something else needs
+# unauthenticated reads, grant them explicitly:
+# [[roles]]
+# name = "public"
+# auth = "none"
+# routes = ["GET /v1/vpn/status", "GET /v1/publicip/ip"]
+```
+
+Instead of a file, `HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE` can hold one role as JSON,
+for example `{"auth":"apikey","apikey":"<a-long-random-key>"}`. It covers every route
+that no file role covers, so that key can call all of them, `GET /v1/vpn/settings`
+included.
+
+Two gluetun settings make swaps fail:
+
+- **Other server filters.** gluetun ANDs every server filter, and exitswitch sets only
+  countries and cities. Do not set `SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`,
+  `SERVER_NUMBER` or a fixed endpoint IP (`OPENVPN_ENDPOINT_IP`,
+  `WIREGUARD_ENDPOINT_IP`): combined with a new country they match no server, gluetun
+  keeps retrying, and the swap times out. Policy filters such as ISPs, categories and
+  the `*_ONLY` toggles are left alone, so every configured location must have servers
+  that satisfy them.
+- **The `custom` provider** has no server list to select from, so it cannot be swapped.
 
 ## Kubernetes sidecar example
 
@@ -180,26 +281,16 @@ One Deployment with three containers sharing the pod's network namespace: gluetu
 tailnet with identity headers), and exitswitch (on loopback, reachable only through
 tailscale). Everything in `<angle brackets>` is a placeholder. This is a sketch to adapt,
 not a drop-in manifest: check gluetun's and tailscale's documentation for your provider
-and cluster.
+and cluster. The tailnet needs HTTPS certificates enabled for `tailscale serve` to
+terminate HTTPS.
 
 Because the containers share one network namespace, gluetun's firewall filters all of
 them: allow the kubelet's probes to reach `opsListen` with `FIREWALL_INPUT_PORTS`, and
 allow in-cluster traffic (cluster DNS, for example) with `FIREWALL_OUTBOUND_SUBNETS`.
 Everything else, including tailscale's own traffic, leaves through the VPN.
 
-<!-- GLUETUN-AUTH: begin (gluetun control-server auth config; owner to verify roles/routes) -->
-gluetun's control server reads its roles from a TOML auth config file. Give exitswitch a
-role with only the routes it uses:
-
-```toml
-# auth-config.toml (stored in the gluetun-auth Secret below)
-[[roles]]
-name = "exitswitch"
-routes = ["GET /v1/vpn/status", "PUT /v1/vpn/settings", "GET /v1/publicip/ip"]
-auth = "apikey"
-apikey = "<a-long-random-key>"
-```
-<!-- GLUETUN-AUTH: end -->
+The `gluetun-auth` Secret holds the TOML above under the key `config.toml`, and the
+`exitswitch-gluetun-apikey` Secret holds the same API key.
 
 ```yaml
 apiVersion: v1
@@ -274,6 +365,8 @@ spec:
                   key: wireguard-private-key
             - name: SERVER_COUNTRIES
               value: "Netherlands"
+            # Plus whatever else your provider needs (WIREGUARD_ADDRESSES, ...).
+            # No other server filter: see "Preparing gluetun".
             # Control server on loopback only, with the auth config above.
             - name: HTTP_CONTROL_SERVER_ADDRESS
               value: "127.0.0.1:8000"
@@ -362,7 +455,8 @@ spec:
             path: /dev/net/tun
             type: CharDevice
         # Use PersistentVolumeClaims for these two so the tailnet node and the
-        # last chosen location survive pod restarts.
+        # last chosen location survive pod restarts (with a pod-level
+        # securityContext fsGroup: 65532 so exitswitch can write its state).
         - name: tailscale-state
           emptyDir: {}
         - name: state

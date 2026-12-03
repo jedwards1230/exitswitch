@@ -49,7 +49,7 @@ A complete example is [`examples/config.yaml`](../examples/config.yaml)
 | `listen` | `host:port` | Required. If `auth.identityHeader` is empty, the host must be loopback (`127.0.0.0/8`, `::1` or `localhost`); an empty host (`:8080`), `0.0.0.0`, `::` or any other address is refused and exitswitch does not start. | restart |
 | `opsListen` | `host:port` | Optional; empty disables the ops listener. Must differ from `listen`. | restart |
 | `gluetun.url` | URL | `http` or `https`, with a host; no credentials, query or fragment. A trailing `/` is trimmed; a path prefix is kept. Default `http://127.0.0.1:8000`. | restart |
-| `stateFile` | path | Optional; empty disables persistence. Its directory must exist and be writable. | restart |
+| `stateFile` | path | Optional; empty disables persistence. Its directory must exist and be writable; this is not checked at startup, and a failed write is logged without failing the swap (§7.2). | restart |
 | `auth.identityHeader` | header name | Optional; `[A-Za-z0-9][A-Za-z0-9-]*`. | restart |
 | `auth.allow` | list of strings | Optional; entries must be non-empty. Matched case-insensitively. | hot |
 | `default` | location id | Required; must be one of `locations[].id`. | hot |
@@ -76,8 +76,8 @@ lists the valid choices.
 exitswitch only ever sets `server_selection.countries` and
 `server_selection.cities`. gluetun ANDs every non-empty server filter, so the
 operator must **not** set any other server filter in gluetun when using exitswitch:
-`SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`, server numbers, or a fixed
-endpoint IP (`SERVER_IP` / `WIREGUARD_ENDPOINT_IP`). A stale filter ANDed with a
+`SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`, `SERVER_NUMBER`, or a fixed
+endpoint IP (`OPENVPN_ENDPOINT_IP` / `WIREGUARD_ENDPOINT_IP`). A stale filter ANDed with a
 new country matches no server; gluetun then reports `crashed` and keeps retrying,
 and the swap ends with `timeout`. Policy filters such as ISPs, categories and the
 `*_ONLY` toggles are left untouched; make sure every configured location has
@@ -98,7 +98,8 @@ Enforced by `TestAuthIdentityHeader`; an unset header on a loopback listen is
 covered by `TestNoIdentityHeaderOnLoopback`.
 
 The reverse proxy must strip any client-supplied copy of the header; exitswitch
-trusts it as given.
+trusts it as given. `tailscale serve` deletes incoming `Tailscale-User-*` headers
+before setting its own, and sets none for tagged devices or Funnel requests.
 
 ## 4. Cross-site protection
 
