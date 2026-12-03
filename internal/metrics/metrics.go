@@ -30,6 +30,7 @@ type Metrics struct {
 	Swaps              *prometheus.CounterVec
 	ReloadFailures     prometheus.Counter
 	StateWriteFailures prometheus.Counter
+	MismatchRetries    prometheus.Counter
 	GluetunReachable   prometheus.Gauge
 
 	currentMu    sync.Mutex      // serializes SetCurrentLocation
@@ -56,13 +57,17 @@ func New() *Metrics {
 			Name: "exitswitch_state_write_failures_total",
 			Help: "Failed writes of the state file after gluetun accepted a swap.",
 		}),
+		MismatchRetries: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "exitswitch_swap_mismatch_retries_total",
+			Help: "Reconnects requested because a swap's exit country was not one of the location's countries.",
+		}),
 		GluetunReachable: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "exitswitch_gluetun_reachable",
 			Help: "1 if the last probe of gluetun's control server succeeded, else 0.",
 		}),
 	}
 	m.Registry.MustRegister(
-		m.CurrentLocation, m.Swaps, m.ReloadFailures, m.StateWriteFailures, m.GluetunReachable,
+		m.CurrentLocation, m.Swaps, m.ReloadFailures, m.StateWriteFailures, m.MismatchRetries, m.GluetunReachable,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

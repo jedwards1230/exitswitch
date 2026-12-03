@@ -42,6 +42,9 @@ button.current { border-color: var(--accent); font-weight: 600; }
 <section class="card" aria-label="Current exit">
 <dl>
 <dt>Location</dt><dd>{{with .Status.Location}}{{.Label}} ({{.ID}}){{else}}unknown{{end}}{{if .Status.Swapping}} <span class="warn">— swap in progress…</span>{{end}}</dd>
+{{- with .Status.Retry}}
+<dt>Reconnecting</dt><dd class="warn">Exit landed in {{.Country}}, reconnecting for another server (attempt {{.Attempt}} of {{.Max}})</dd>
+{{- end}}
 <dt>VPN status</dt><dd>{{or .Status.VPNStatus "unknown"}}</dd>
 <dt>Public IP</dt><dd>{{or .Status.PublicIP "—"}}</dd>
 <dt>Exit country</dt><dd>{{or .Status.Country "—"}}{{with .Status.City}}, {{.}}{{end}}{{if .Status.ExitCountryMismatch}} <span class="warn">(differs from the selected location)</span>{{end}}</dd>

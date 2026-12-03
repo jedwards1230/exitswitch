@@ -54,8 +54,13 @@ server closely enough to exercise every code path:
   applying), `PutHang` (apply, then never answer: a lost response), `Down`,
   `SettingsGetStatus`, `NeverUp`, `EmptyPolls`, `StalePolls`, `StartingPolls`
   (status stays `starting` while the new IP is already set), `SameIP`,
-  `ExitCountry`, `Provider: "custom"`, and the unmanaged filters `Regions`,
-  `Hostnames`, `Names`.
+  `ExitCountry`, `ExitCountries` (scripted exit country per connection),
+  `Provider: "custom"`, and the unmanaged filters `Regions`, `Hostnames`, `Names`;
+- implements `PUT /v1/vpn/status` with gluetun's `ApplyStatus` rules (`stopped`
+  only from running and clearing the public IP, `running` only from stopped or
+  completed and picking a new connection, otherwise `already <status>`), records
+  it (`StatusPuts`, `StatusPutStarted`), and can block (`StatusPutBlock`) or
+  fail (`StatusPutStatus`) it.
 
 Its `GET /v1/vpn/settings` response includes a fake WireGuard private key, so
 tests can assert that the settings body never reaches the logs.
@@ -76,6 +81,7 @@ tests can assert that the settings body never reaches the logs.
 - `TestIsLoopback`: which listen addresses count as loopback.
 - `TestLocationMatches`: case-insensitive set equality used by the startup
   restore (absent and empty city lists are equal).
+- `TestMismatchRetries`: `swap.mismatchRetries` default, range and type checks.
 - `TestAllowed`: ASCII-only case-insensitive allow-list matching (a Kelvin-sign
   lookalike does not match).
 - `TestHostIsLoopback`: which `Host` values count as loopback for the
@@ -93,6 +99,7 @@ tests can assert that the settings body never reaches the logs.
   truncated and folded to one line; the PUT timeout.
 - `TestSelectionReadsOnlyTheServerSelection`, `TestSelectionErrorHidesBody`:
   the minimal decode of `GET /v1/vpn/settings` and no echo of its error body.
+- `TestSetVPNStatus`: the status PUT body, `{"outcome"}` decoding and errors.
 - `TestForeignFilters`: which unmanaged server filters block a swap.
 - `TestClientIgnoresEnvironmentProxy`: the transport never uses an env proxy.
 - `TestGetErrors`: undecodable and unreachable responses.
@@ -132,6 +139,22 @@ tests can assert that the settings body never reaches the logs.
   to gluetun.
 - `TestFormSwapRedirects`: `POST /select` answers 303 and swaps in the
   background.
+
+### `internal/app/retry_test.go`
+
+Exit-country mismatch reconnects (CONTRACT.md §7.3):
+
+- `TestMismatchRetryThenMatch`: one reconnect (stop then start, no settings
+  re-sent) lands in the right country; counter 1, no warning.
+- `TestMismatchRetriesExhausted`: two reconnects, then the warning and
+  `exitCountryMismatch`; the result stays `success`.
+- `TestMismatchRetriesDisabled`: `mismatchRetries: 0` sends no status PUT.
+- `TestMismatchRetryFailureEndsSwap`: a failed reconnect ends the swap as
+  `gluetun_error` and keeps the persisted state.
+- `TestConcurrentSwapDuringMismatchRetry`: the status `retry` object and the page
+  message during a reconnect, and 409 for a concurrent swap.
+- `TestMismatchRetriesHotReload`: reloaded values apply to the next swap.
+- `TestShutdownDuringMismatchRetry`: `Close` mid-reconnect gives 503 `canceled`.
 
 ### `internal/app/http_test.go`
 

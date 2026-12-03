@@ -48,7 +48,7 @@ go run ./cmd/exitswitch --version
    gluetun), it never queues. `Start` takes the lock for the restore before the control
    listener serves.
 5. **Reload never changes listeners or identity.** Hot reload applies `locations`,
-   `default` and `auth.allow` only. `listen`, `opsListen`, `gluetun.url`, `stateFile`
+   `default`, `auth.allow` and `swap.mismatchRetries` only. `listen`, `opsListen`, `gluetun.url`, `stateFile`
    and `auth.identityHeader` changes are logged as "restart required" and ignored; an
    invalid config keeps the old one.
 6. **No identity header, no public listener.** With `auth.identityHeader` empty the
@@ -84,6 +84,12 @@ go run ./cmd/exitswitch --version
   503 (`ErrStartingUp`) and the page does not claim a swap is running; once gluetun
   answers and until the restore settles they get 409. Tests that swap must first wait
   for the restore (the harness's `waitRestored`).
+- **Identical settings never reconnect.** gluetun compares a settings PUT with the
+  current settings (`reflect.DeepEqual`) and answers `settings left unchanged` without
+  restarting. To get a fresh random server for the same selection (the mismatch
+  retry), stop and start the loop with `PUT /v1/vpn/status` (`stopped`, then
+  `running`). Both answer `already <status>` instead of acting when the loop is not
+  in the expected state (for example crashed), so always wait on the tunnel after.
 - **A failed settings PUT may still have switched.** gluetun applies settings on its own
   context, so a lost response (timeout, transport error, shutdown) is followed by a
   re-read of the selection; only a non-2xx answer is a definite rejection.

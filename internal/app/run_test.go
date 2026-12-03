@@ -51,6 +51,8 @@ func TestOpsEndpoints(t *testing.T) {
 		`exitswitch_swaps_total{result="gluetun_error"} 0`,
 		`exitswitch_swaps_total{result="timeout"} 0`,
 		"exitswitch_config_reload_failures_total 0",
+		"exitswitch_swap_mismatch_retries_total 0",
+		"exitswitch_state_write_failures_total 0",
 		"exitswitch_gluetun_reachable 1",
 		"go_goroutines",
 	} {

@@ -135,6 +135,42 @@ func TestSetSelectionErrors(t *testing.T) {
 	}
 }
 
+func TestSetVPNStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantOutcome string
+		wantErr     string
+	}{
+		{name: "outcome decoded", status: http.StatusOK, body: `{"outcome":"stopped"}` + "\n", wantOutcome: "stopped"},
+		{name: "already outcome", status: http.StatusOK, body: `{"outcome":"already crashed"}`, wantOutcome: "already crashed"},
+		{name: "400 text surfaced", status: http.StatusBadRequest, body: "invalid status: paused\n", wantErr: "HTTP 400: invalid status: paused"},
+		{name: "bad JSON", status: http.StatusOK, body: "stopped", wantErr: "decoding response"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, reqs := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			out, err := New(srv.URL, "k").SetVPNStatus(t.Context(), StatusStopped)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil || out != tc.wantOutcome {
+				t.Fatalf("SetVPNStatus = %q, %v, want %q", out, err, tc.wantOutcome)
+			}
+			r := reqs()[0]
+			if r.method != http.MethodPut || r.uri != PathVPNStatus || r.body != `{"status":"stopped"}` ||
+				r.contentType != "application/json" || r.apiKey != "k" {
+				t.Errorf("request = %+v", r)
+			}
+		})
+	}
+}
+
 func TestSetSelectionTimeout(t *testing.T) {
 	release := make(chan struct{})
 	srv, _ := newServer(t, func(http.ResponseWriter, *http.Request) { <-release })

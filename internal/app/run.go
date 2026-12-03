@@ -73,8 +73,9 @@ func Run(ctx context.Context, opts Options) error {
 		Handler:           svc.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		// PUT /api/v1/location blocks for the gluetun PUT plus the tunnel wait.
-		WriteTimeout: t.SwapTimeout + 2*time.Minute,
+		// PUT /api/v1/location lifts this per request: it long-polls a swap
+		// that bounds itself (see handlePutLocation).
+		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
 	servers = append(servers, srv)

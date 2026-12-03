@@ -64,6 +64,15 @@ type State struct {
 	NeverUp bool
 	// ExitCountry, when set, overrides the country reported after a PUT.
 	ExitCountry string
+	// ExitCountries scripts the exit country of successive connections
+	// (settings PUT or status restart); each connection consumes the first
+	// entry. When empty, ExitCountry or the selected countries apply.
+	ExitCountries []string
+	// StatusPutBlock, when non-nil, makes PUT /v1/vpn/status wait until it
+	// is closed before acting.
+	StatusPutBlock chan struct{}
+	// StatusPutStatus, when non-zero, fails PUT /v1/vpn/status with it.
+	StatusPutStatus int
 	// StalePolls is how many publicip GETs after a PUT still report the
 	// pre-PUT IP (before the EmptyPolls window).
 	StalePolls int
@@ -75,8 +84,10 @@ type State struct {
 // Fake is a fake gluetun control server.
 type Fake struct {
 	Server *httptest.Server
-	// PutStarted receives once per PUT as soon as the request arrives.
+	// PutStarted receives once per settings PUT as soon as it arrives.
 	PutStarted chan struct{}
+	// StatusPutStarted receives once per PUT /v1/vpn/status as it arrives.
+	StatusPutStarted chan struct{}
 
 	mu        sync.Mutex
 	st        State
@@ -91,7 +102,8 @@ type Fake struct {
 // New starts a fake reporting a running VPN in the Netherlands.
 func New() *Fake {
 	f := &Fake{
-		PutStarted: make(chan struct{}, 16),
+		PutStarted:       make(chan struct{}, 16),
+		StatusPutStarted: make(chan struct{}, 16),
 		st: State{
 			Provider:  "examplevpn",
 			Countries: []string{"Netherlands"},
@@ -132,6 +144,17 @@ func (f *Fake) Requests() []Request {
 	return append([]Request(nil), f.requests...)
 }
 
+// StatusPuts returns the bodies of the recorded PUT /v1/vpn/status requests.
+func (f *Fake) StatusPuts() []string {
+	var out []string
+	for _, r := range f.Requests() {
+		if r.Method == http.MethodPut && r.Path == "/v1/vpn/status" {
+			out = append(out, r.Body)
+		}
+	}
+	return out
+}
+
 // Puts returns only the recorded PUT /v1/vpn/settings requests.
 func (f *Fake) Puts() []Request {
 	var out []Request
@@ -165,6 +188,8 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.Method + " " + r.RequestURI {
 	case "GET /v1/vpn/status":
 		f.serveStatus(w)
+	case "PUT /v1/vpn/status":
+		f.serveStatusPut(w, body, st)
 	case "GET /v1/publicip/ip":
 		f.servePublicIP(w)
 	case "GET /v1/vpn/settings":
@@ -261,25 +286,88 @@ func (f *Fake) apply(countries, cities []string) string {
 	if cities != nil {
 		f.st.Cities = cities
 	}
+	f.connect()
+	return "running"
+}
+
+// serveStatusPut mimics gluetun's ApplyStatus: "stopped" acts only from
+// running, "running" only from stopped or completed; otherwise the outcome
+// is "already <status>". Starting picks a new connection.
+func (f *Fake) serveStatusPut(w http.ResponseWriter, body []byte, st State) {
+	select {
+	case f.StatusPutStarted <- struct{}{}:
+	default:
+	}
+	if st.StatusPutBlock != nil {
+		<-st.StatusPutBlock
+	}
+	if st.StatusPutStatus != 0 {
+		http.Error(w, "status change failed", st.StatusPutStatus)
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	cur := f.st.VPNStatus
+	outcome := "already " + cur
+	switch req.Status {
+	case "stopped":
+		if cur == "running" {
+			f.st.VPNStatus = "stopped"
+			f.st.IP, f.st.Country, f.st.City = "", "", ""
+			f.stale, f.pending, f.starting = 0, 0, 0
+			outcome = "stopped"
+		}
+	case "running":
+		if cur == "stopped" || cur == "completed" {
+			f.connect()
+			outcome = "running"
+		}
+	default:
+		f.mu.Unlock()
+		http.Error(w, "invalid status: "+req.Status, http.StatusBadRequest)
+		return
+	}
+	f.mu.Unlock()
+	writeJSON(w, map[string]string{"outcome": outcome})
+}
+
+// connect simulates the VPN loop (re)starting with a server matching the
+// current selection. f.mu must be held.
+func (f *Fake) connect() {
 	f.st.VPNStatus = "running"
 	f.staleIP, f.stale = f.st.IP, f.st.StalePolls
 	switch {
 	case f.st.SameIP:
-		f.st.Country = strings.Join(f.st.Countries, "")
+		f.st.Country = f.nextCountry()
 	case f.st.NeverUp:
 		f.st.IP, f.st.Country, f.st.City = "", "", ""
 	default:
 		f.ipCounter++
 		f.st.IP = fmt.Sprintf("203.0.113.%d", f.ipCounter)
-		f.st.Country = strings.Join(f.st.Countries, "")
-		if f.st.ExitCountry != "" {
-			f.st.Country = f.st.ExitCountry
-		}
+		f.st.Country = f.nextCountry()
 		f.st.City = strings.Join(f.st.Cities, "")
 	}
 	f.pending = f.st.EmptyPolls
 	f.starting = f.st.StartingPolls
-	return "running"
+}
+
+// nextCountry returns the exit country of a new connection. f.mu must be held.
+func (f *Fake) nextCountry() string {
+	if len(f.st.ExitCountries) > 0 {
+		c := f.st.ExitCountries[0]
+		f.st.ExitCountries = f.st.ExitCountries[1:]
+		return c
+	}
+	if f.st.ExitCountry != "" {
+		return f.st.ExitCountry
+	}
+	return strings.Join(f.st.Countries, "")
 }
 
 func sliceEqual(a, b []string) bool {

@@ -23,6 +23,12 @@ const DefaultGluetunURL = "http://127.0.0.1:8000"
 // MaxFileSize bounds the config file size accepted by LoadFile.
 const MaxFileSize = 1 << 20
 
+// Bounds and default for swap.mismatchRetries.
+const (
+	DefaultMismatchRetries = 2
+	MaxMismatchRetries     = 10
+)
+
 var (
 	idPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 	headerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
@@ -42,6 +48,8 @@ type Config struct {
 	StateFile string `yaml:"stateFile"`
 	// Auth configures identity-header authorization.
 	Auth Auth `yaml:"auth"`
+	// Swap tunes swap behavior. Hot-reloaded.
+	Swap Swap `yaml:"swap"`
 	// Default is the location id applied when no valid state exists.
 	Default string `yaml:"default"`
 	// Locations is the list of selectable exit locations.
@@ -63,6 +71,23 @@ type Auth struct {
 	// Allow lists permitted logins (case-insensitive). Empty allows any
 	// request that carries a non-empty identity header.
 	Allow []string `yaml:"allow"`
+}
+
+// Swap tunes swap behavior.
+type Swap struct {
+	// MismatchRetries is how many times a swap reconnects gluetun (for a
+	// fresh random server) when the exit country is not one of the
+	// location's countries. Absent means DefaultMismatchRetries; 0 disables
+	// retries. Read it with Config.MismatchRetries.
+	MismatchRetries *int `yaml:"mismatchRetries"`
+}
+
+// MismatchRetries returns swap.mismatchRetries with its default applied.
+func (c *Config) MismatchRetries() int {
+	if c.Swap.MismatchRetries == nil {
+		return DefaultMismatchRetries
+	}
+	return *c.Swap.MismatchRetries
 }
 
 // Location is one selectable exit location.
@@ -214,6 +239,9 @@ func (c *Config) Validate() error {
 				errs = append(errs, fmt.Errorf("locations[%d].cities[%d] is empty", i, j))
 			}
 		}
+	}
+	if r := c.Swap.MismatchRetries; r != nil && (*r < 0 || *r > MaxMismatchRetries) {
+		errs = append(errs, fmt.Errorf("swap.mismatchRetries %d must be between 0 and %d", *r, MaxMismatchRetries))
 	}
 	if c.Default == "" {
 		errs = append(errs, errors.New("default is required"))

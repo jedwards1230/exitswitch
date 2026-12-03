@@ -30,6 +30,9 @@ exitswitch talks only to gluetun's HTTP control server at `gluetun.url`:
 4. It polls gluetun's VPN status and public IP until the VPN is `running` with a public
    IP that is new (or reappeared after gluetun cleared it during the restart), or until
    90 seconds pass, and reports success or failure.
+   If the exit country is not one of the location's countries (some servers exit
+   elsewhere), it asks gluetun to stop and start the VPN, which picks another random
+   matching server, up to `swap.mismatchRetries` times (default 2) before warning.
    If gluetun's answer to the update is lost (a timeout or a dropped connection),
    exitswitch re-reads its selection: gluetun applies settings even when the client has
    gone, so a matching selection counts as accepted.
@@ -89,6 +92,12 @@ auth:
   # the header.
   allow: []
 
+swap:
+  # When a swap exits in a country that is not one of the location's
+  # countries, reconnect gluetun (a new random matching server) up to this many
+  # times before warning. 0 = warn only. Default 2, range 0-10.
+  mismatchRetries: 2
+
 # Location id applied when no saved state exists.
 default: nl
 
@@ -122,6 +131,7 @@ Validation is strict, and an invalid file stops exitswitch from starting:
 - Location ids match `^[a-z0-9][a-z0-9-]{0,31}$` and are unique; `label` defaults to the
   id; every location needs at least one country; `default` must be a configured id.
 - `auth.allow` entries are matched case-insensitively.
+- `swap.mismatchRetries` is an integer from 0 to 10 (default 2).
 - The file must be a regular file (a symlink to one is fine) of at most 1 MiB.
 
 The full field reference is in [`docs/CONTRACT.md`](docs/CONTRACT.md) §2.
@@ -130,7 +140,8 @@ The full field reference is in [`docs/CONTRACT.md`](docs/CONTRACT.md) §2.
 
 exitswitch re-reads the config file about every 10 seconds and compares a hash of its
 content (it does not rely on file-change notifications, which miss the symlink swap
-Kubernetes uses to update a mounted ConfigMap). `locations`, `default` and `auth.allow`
+Kubernetes uses to update a mounted ConfigMap). `locations`, `default`, `auth.allow` and
+`swap.mismatchRetries` (from the next swap on)
 take effect without a restart. An invalid new config is rejected: the previous config
 stays active, an error is logged and `exitswitch_config_reload_failures_total` increases.
 Changes to `listen`, `opsListen`, `gluetun.url`, `stateFile` or `auth.identityHeader`
@@ -199,6 +210,7 @@ specified in [`docs/CONTRACT.md`](docs/CONTRACT.md) §5 and §6.
 | `exitswitch_current_location{location}` | gauge | 1 for the active location id, 0 for the others. |
 | `exitswitch_swaps_total{result}` | counter | Swaps attempted (including the startup restore when it sends an update), by `result`: `success`, `gluetun_error`, `timeout`, `refused` (custom provider or unmanaged server filters) or `canceled` (shutdown). |
 | `exitswitch_config_reload_failures_total` | counter | Config reloads rejected as invalid. |
+| `exitswitch_swap_mismatch_retries_total` | counter | Reconnects requested because a swap exited in the wrong country (the swap itself still counts as `success`). |
 | `exitswitch_state_write_failures_total` | counter | Failed writes of `stateFile` after gluetun accepted a swap (the swap still succeeds; the status shows `stateError`). |
 | `exitswitch_gluetun_reachable` | gauge | 1 when the last probe of gluetun succeeded. |
 
@@ -239,6 +251,7 @@ routes (checked against gluetun v3.41.3):
 | Route | Needed | Used for |
 |---|---|---|
 | `GET /v1/vpn/status` | yes | readiness probe and waiting for the tunnel |
+| `PUT /v1/vpn/status` | yes, unless `swap.mismatchRetries` is 0 | reconnecting (stop, then start) when the exit country is wrong |
 | `GET /v1/publicip/ip` | yes | waiting for the new exit IP; the page and status |
 | `PUT /v1/vpn/settings` | yes | the swap |
 | `GET /v1/vpn/settings` | optional | at startup, skipping the update when gluetun already uses the restored location; before each swap, refusing the `custom` provider |
@@ -261,6 +274,7 @@ auth = "apikey"
 apikey = "<a-long-random-key>"
 routes = [
   "GET /v1/vpn/status",
+  "PUT /v1/vpn/status", # mismatch reconnects; omit only with swap.mismatchRetries: 0
   "GET /v1/publicip/ip",
   "PUT /v1/vpn/settings",
   "GET /v1/vpn/settings", # optional, see above

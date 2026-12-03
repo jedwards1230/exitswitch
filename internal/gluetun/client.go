@@ -254,6 +254,53 @@ func (c *Client) SetSelection(ctx context.Context, countries, cities []string) (
 	return sanitize(text), nil
 }
 
+// VPN loop statuses accepted by SetVPNStatus.
+const (
+	StatusStopped = "stopped"
+	StatusRunning = "running"
+)
+
+// SetVPNStatus sends PUT /v1/vpn/status with {"status":"stopped"} or
+// {"status":"running"}. gluetun applies it synchronously and answers
+// {"outcome":"..."}: the new status, or "already <status>" when the loop
+// was not in a state the request acts on. Stopping and then starting the
+// loop makes gluetun pick a new random server among those matching the
+// current selection (re-sending identical settings does not reconnect).
+func (c *Client) SetVPNStatus(ctx context.Context, status string) (string, error) {
+	body, err := json.Marshal(struct {
+		Status string `json:"status"`
+	}{status})
+	if err != nil {
+		return "", fmt.Errorf("encoding status: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.putTimeout)
+	defer cancel()
+	req, err := c.newRequest(ctx, http.MethodPut, PathVPNStatus, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("gluetun PUT %s: %w", PathVPNStatus, err)
+	}
+	defer func() {
+		drain(resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		text, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		return "", &HTTPError{Method: http.MethodPut, Path: PathVPNStatus, StatusCode: resp.StatusCode, Body: sanitize(text)}
+	}
+	var out struct {
+		Outcome string `json:"outcome"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(&out); err != nil {
+		return "", fmt.Errorf("gluetun PUT %s: decoding response: %w", PathVPNStatus, err)
+	}
+	return out.Outcome, nil
+}
+
 func (c *Client) getJSON(ctx context.Context, path string, out any, exposeErrorBody bool) error {
 	ctx, cancel := context.WithTimeout(ctx, c.getTimeout)
 	defer cancel()

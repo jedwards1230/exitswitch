@@ -97,6 +97,43 @@ func TestParseInvalid(t *testing.T) {
 	}
 }
 
+func TestMismatchRetries(t *testing.T) {
+	base := "listen: 127.0.0.1:8080\ndefault: nl\nlocations:\n  - id: nl\n    countries: [Netherlands]\n"
+	tests := []struct {
+		name    string
+		extra   string
+		want    int
+		wantErr string
+	}{
+		{name: "absent uses the default", want: DefaultMismatchRetries},
+		{name: "empty swap section uses the default", extra: "swap: {}\n", want: DefaultMismatchRetries},
+		{name: "zero disables retries", extra: "swap:\n  mismatchRetries: 0\n", want: 0},
+		{name: "explicit value", extra: "swap:\n  mismatchRetries: 5\n", want: 5},
+		{name: "maximum", extra: "swap:\n  mismatchRetries: 10\n", want: 10},
+		{name: "negative", extra: "swap:\n  mismatchRetries: -1\n", wantErr: "swap.mismatchRetries -1 must be between 0 and 10"},
+		{name: "above maximum", extra: "swap:\n  mismatchRetries: 11\n", wantErr: "must be between 0 and 10"},
+		{name: "not an integer", extra: "swap:\n  mismatchRetries: two\n", wantErr: "cannot unmarshal"},
+		{name: "unknown swap key", extra: "swap:\n  retries: 1\n", wantErr: "field retries not found"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Parse([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse error = %v, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.MismatchRetries(); got != tc.want {
+				t.Errorf("MismatchRetries = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIsLoopback(t *testing.T) {
 	tests := map[string]bool{
 		"127.0.0.1:8080": true,

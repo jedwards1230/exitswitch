@@ -33,6 +33,8 @@ stateFile: "/var/lib/exitswitch/state.json"   # empty = no persistence
 auth:
   identityHeader: "Tailscale-User-Login"
   allow: []
+swap:
+  mismatchRetries: 2              # reconnects when the exit country is wrong
 default: nl
 locations:
   - id: nl
@@ -52,6 +54,7 @@ A complete example is [`examples/config.yaml`](../examples/config.yaml)
 | `stateFile` | path | Optional; empty disables persistence. Its directory must exist and be writable; this is not checked at startup, and a failed write is logged without failing the swap (§7.2). | restart |
 | `auth.identityHeader` | header name | Optional; `[A-Za-z0-9][A-Za-z0-9-]*`. | restart |
 | `auth.allow` | list of strings | Optional; entries must be non-empty. Matched case-insensitively. | hot |
+| `swap.mismatchRetries` | integer | Optional, default `2`, between `0` and `10`. How many times a swap reconnects gluetun when the exit country is not one of the location's countries (§7.3); `0` only warns. Read at the start of each swap. | hot |
 | `default` | location id | Required; must be one of `locations[].id`. | hot |
 | `locations` | list | At least one entry. | hot |
 | `locations[].id` | string | `^[a-z0-9][a-z0-9-]{0,31}$`, unique. | hot |
@@ -142,7 +145,9 @@ VPN status, public IP, exit country and city, the last swap's result, and one
 JavaScript: while a swap (including one sent by the startup restore) runs, the
 page carries `<meta http-equiv="refresh" content="3; url=/">` and the buttons are
 disabled. The refresh always targets `/`, because error pages are rendered at
-`/select`, which only accepts POST. The only
+`/select`, which only accepts POST. During a mismatch reconnect (§7.3) the page
+also shows "Exit landed in <country>, reconnecting for another server (attempt N
+of M)" (`TestConcurrentSwapDuringMismatchRetry`). The only
 inline code is a `<style>` element authorized by a per-response CSP nonce
 (`style-src 'nonce-...'`). Enforced by `TestIndexPage` and
 `TestIndexPageEscapesIdentity`.
@@ -170,6 +175,7 @@ cross-site (plain text). Enforced by `TestFormSelectErrorPages` and
   "exitCountryMismatch": false,
   "gluetunError": "gluetun GET /v1/vpn/status: ...",
   "stateError": "renaming state file: ...",
+  "retry": {"attempt": 2, "max": 3, "country": "Norway"},
   "lastSwap": {"id": "jp", "result": "success", "error": "", "at": "2026-01-01T12:00:00Z", "by": "alice"}
 }
 ```
@@ -187,10 +193,16 @@ cross-site (plain text). Enforced by `TestFormSelectErrorPages` and
   server list.
 - `stateError`: the last `stateFile` write error, omitted when empty; cleared
   by the next successful write (`TestStateWriteFailure`).
+- `retry`: `null` except while a mismatch reconnect (§7.3) runs. `attempt`
+  counts connections, so the swap's own connection is attempt 1, the first
+  reconnect is attempt 2, and `max` is `1 + swap.mismatchRetries`. `country` is
+  the exit country of the connection being replaced. Always present.
 - `exitCountryMismatch`: `true` when `country` loosely (case-insensitive,
-  substring either way) matches none of the location's countries. Informational
-  only; some providers route a server's traffic out of another country, and the
-  lookup service may spell names differently.
+  substring either way) matches none of the location's countries, computed when
+  no swap is running. exitswitch reconnects first (§7.3), so this stays `true`
+  only when every attempt exited elsewhere. Some providers route a server's
+  traffic out of another country, and the lookup service may spell names
+  differently.
 - `lastSwap`: the most recent swap (including the startup restore), or `null`.
   `result` is one of the values in §8; `error` is omitted when empty; `by` is
   the login, `startup` for the restore, omitted when empty.
@@ -211,7 +223,9 @@ Enforced by `TestStatusAndLocationsJSON` and `TestHotReloadValid`.
 ### `PUT /api/v1/location`
 
 Request: `Content-Type: application/json`, body `{"id":"jp"}` (unknown fields and
-trailing data rejected). The call blocks until the swap finishes.
+trailing data rejected). The call blocks until the swap finishes, including any
+mismatch reconnects; the server's 30 s write timeout is lifted for this response
+because the swap bounds itself with its own timeouts.
 
 | Status | When |
 |---|---|
@@ -259,10 +273,11 @@ from the environment, so the key only ever reaches gluetun. Enforced by
 | `GET /v1/publicip/ip` | Swap polling and status. |
 | `GET /v1/vpn/settings` | Only `provider.name` and `provider.server_selection.{countries,cities,regions,hostnames,names,numbers}` are decoded (none hold credentials); the rest of the body (which contains credentials) is discarded and never logged, and error bodies from this route are dropped (`TestSelectionReadsOnlyTheServerSelection`, `TestSelectionErrorHidesBody`). Optional: if gluetun's auth config does not grant it, swaps and the restore still work. |
 | `PUT /v1/vpn/settings` | The swap. |
+| `PUT /v1/vpn/status` | Mismatch reconnects (§7.3): `{"status":"stopped"}`, then `{"status":"running"}`. Not sent when `swap.mismatchRetries` is 0 or the first exit matches. |
 
 A gluetun role for exitswitch therefore needs `GET /v1/vpn/status`,
-`GET /v1/publicip/ip` and `PUT /v1/vpn/settings`, plus optionally
-`GET /v1/vpn/settings`.
+`PUT /v1/vpn/status`, `GET /v1/publicip/ip` and `PUT /v1/vpn/settings`, plus
+optionally `GET /v1/vpn/settings`.
 
 ### 7.1 The swap PUT
 
@@ -320,8 +335,70 @@ error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionEr
    running state with an IP counts (`TestSwapSettingsLeftUnchanged`). The wait
    is bounded by 90 s (`timeout`, `TestSwapTimeout`). The `running` and IP rules
    are enforced by `TestSwapWaitsForTheNewTunnel`.
-7. If the exit `country` matches none of the location's countries, a warning is
-   logged and `exitCountryMismatch` is set; the swap still succeeds.
+7. If the exit `country` matches none of the location's countries, reconnect up
+   to `swap.mismatchRetries` times (§7.3). If it still does not match, a warning
+   is logged and `exitCountryMismatch` is set; the swap still ends as `success`
+   (`TestSwapExitCountryMismatch`).
+
+### 7.3 Exit-country mismatch reconnects
+
+Some providers list a server under one country while its traffic exits in
+another (for example Tor-exit or virtual-location servers), and the IP lookup may
+spell a country differently. When a swap's tunnel is up and the exit `country`
+is non-empty and loosely matches none of the location's countries, exitswitch
+reconnects gluetun for a different server, up to `swap.mismatchRetries` times
+(read when the swap starts, so a reload applies from the next swap):
+
+1. Log at info (`exitCountry`, `attempt`, `max`), set `retry` in the status,
+   increment `exitswitch_swap_mismatch_retries_total`.
+2. `PUT /v1/vpn/status` `{"status":"stopped"}`, then `{"status":"running"}`,
+   each answered with JSON `{"outcome":"..."}` (60 s timeout each). Re-sending
+   the same settings would not reconnect: gluetun compares them with
+   `reflect.DeepEqual` and answers `settings left unchanged`
+   (gluetun v3.41.3 `internal/vpn/state/vpn.go:18-31`).
+3. Wait for the tunnel exactly as in step 6, with the replaced connection's IP
+   as the old IP (gluetun clears `public_ip` on stop, `internal/vpn/cleanup.go:16`).
+4. Re-check the country.
+
+How gluetun handles it (v3.41.3):
+
+- The route is `PUT /v1/vpn/status` (`internal/server/vpn.go:32-56`, handler
+  `setStatus` at :69-92). The body is `{"status":"stopped"|"running"}`; any other
+  value is a 400 (`internal/server/wrappers.go:11-24`). The response is
+  `{"outcome":"..."}` (`outcomeWrapper`, `wrappers.go:33-35`).
+- `ApplyStatus` (`internal/loopstate/apply.go`) is synchronous and serialized.
+  `stopped` acts only when the loop is `running`, and `running` acts only from
+  `stopped` or `completed`; otherwise the outcome is `already <status>`. If the
+  VPN has crashed, both calls are no-ops and gluetun's own crash loop reconnects
+  with backoff; exitswitch just keeps waiting.
+- Starting re-runs the loop (`internal/vpn/run.go`: `case <-l.start` ends the
+  inner loop, and the outer loop re-reads the settings at :22). It then calls the
+  provider's `GetConnection` (`internal/vpn/wireguard.go:22`,
+  `internal/vpn/openvpn.go:26`), which filters servers and calls
+  `pickConnection` (`internal/provider/utils/connection.go:41,78`).
+- The pick is uniformly random among all matching servers
+  (`internal/provider/utils/pick.go:21-57`, `rand.New(source).Intn(...)`, with
+  the source seeded once in `internal/provider/providers.go:58`). It is not
+  sticky, but it can pick the same server again (probability 1/n per attempt).
+  With a WireGuard endpoint IP pinned it always returns that server
+  (`getTargetIPConnection`), so retries cannot help (§2.1 says not to pin one).
+
+Outcomes:
+
+- A matching country ends the retries; the swap is `success` with no warning
+  (`TestMismatchRetryThenMatch`).
+- After the last retry still mismatches, the warning is logged and
+  `exitCountryMismatch` is `true`; the result is still `success`
+  (`TestMismatchRetriesExhausted`). With `mismatchRetries: 0` no status PUT is
+  sent (`TestMismatchRetriesDisabled`).
+- A failed reconnect (non-2xx or transport error on a status PUT: `gluetun_error`;
+  tunnel wait: `timeout`; shutdown: `canceled`) ends the swap with that result.
+  State was already persisted when the settings PUT was accepted and is left as
+  is (`TestMismatchRetryFailureEndsSwap`, `TestShutdownDuringMismatchRetry`).
+- The whole sequence holds the swap lock, so a concurrent swap gets 409
+  (`TestConcurrentSwapDuringMismatchRetry`). A reload of `mismatchRetries`
+  applies from the next swap (`TestMismatchRetriesHotReload`).
+- The startup restore's swap retries the same way.
 
 ## 8. Metrics
 
@@ -331,9 +408,11 @@ error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionEr
 | `exitswitch_swaps_total` | counter | `result` | Swaps by result: `success`, `gluetun_error`, `timeout`, `refused` (custom provider or unmanaged server filters), `canceled` (shutdown during a swap). All are pre-initialized to 0. Includes the startup restore when it sends a PUT. |
 | `exitswitch_config_reload_failures_total` | counter | | Reloads rejected because the file was unreadable or invalid. Counted once per distinct bad content (or once per run of read errors). |
 | `exitswitch_state_write_failures_total` | counter | | Failed `stateFile` writes after gluetun accepted a swap. |
+| `exitswitch_swap_mismatch_retries_total` | counter | | Mismatch reconnects started (one per stop+start pair, §7.3). A swap that ends with the mismatch warning still counts as `success` in `exitswitch_swaps_total`. |
 | `exitswitch_gluetun_reachable` | gauge | | 1 if the last gluetun probe succeeded, else 0. |
 
-Enforced by `TestSetCurrentLocation`, `TestSwapHappyPath`, `TestSwapGluetunError`,
+Enforced by `TestMismatchRetryThenMatch`, `TestMismatchRetriesExhausted`,
+`TestSetCurrentLocation`, `TestSwapHappyPath`, `TestSwapGluetunError`,
 `TestSwapTimeout`, `TestSwapRefusedForIncompatibleGluetunSettings`,
 `TestShutdownDuringSwap`, `TestStateWriteFailure`,
 `TestHotReloadInvalidKeepsOldConfig` and `TestOpsEndpoints`.
@@ -375,7 +454,7 @@ used. On a change:
 - Invalid or unreadable: the running config is kept, an error is logged and
   `exitswitch_config_reload_failures_total` is incremented
   (`TestHotReloadInvalidKeepsOldConfig`, `TestHotReloadMissingFile`).
-- Valid: `locations`, `default` and `auth.allow` take effect immediately
+- Valid: `locations`, `default`, `auth.allow` and `swap.mismatchRetries` take effect immediately (`mismatchRetries` from the next swap)
   (`TestHotReloadValid`, `TestHotReloadConfigMapSymlinkSwap`).
 - A changed `listen`, `opsListen`, `gluetun.url`, `stateFile` or
   `auth.identityHeader` is logged as `restart required` with the field name, and

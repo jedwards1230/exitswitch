@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/jedwards1230/exitswitch/internal/config"
 )
@@ -213,6 +214,14 @@ func (s *Service) handlePutLocation(w http.ResponseWriter, r *http.Request) {
 	}
 	user := userFrom(r.Context())
 	done, err := s.StartSwap(req.ID, user)
+	if err == nil {
+		// This handler long-polls the swap, whose duration grows with
+		// swap.mismatchRetries; the swap bounds itself with its own
+		// timeouts, so lift the server's write deadline for this response.
+		if derr := http.NewResponseController(w).SetWriteDeadline(time.Time{}); derr != nil {
+			s.log.Debug("could not clear the write deadline", "error", derr)
+		}
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrUnknownLocation):

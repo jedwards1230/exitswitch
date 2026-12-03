@@ -26,6 +26,13 @@ auth:
   # request that carries the identity header. Hot-reloaded.
   allow: []
 
+swap:
+  # When a swap's exit country is not one of the location's countries, ask
+  # gluetun to reconnect (it picks a new random matching server) up to this
+  # many times before warning. 0 only warns. Default 2, at most 10.
+  # Hot-reloaded.
+  mismatchRetries: 2
+
 # Location applied when there is no valid persisted choice. Hot-reloaded.
 default: nl
 

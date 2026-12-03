@@ -63,6 +63,15 @@ func (t Timings) withDefaults() Timings {
 	return t
 }
 
+// RetryView describes a mismatch reconnect in progress. Attempt counts
+// connections: the swap's own connection is attempt 1, so the first
+// reconnect is attempt 2 and Max is 1 + swap.mismatchRetries.
+type RetryView struct {
+	Attempt int    `json:"attempt"`
+	Max     int    `json:"max"`
+	Country string `json:"country"` // exit country of the previous connection
+}
+
 // SwapRecord describes the outcome of the most recent swap.
 type SwapRecord struct {
 	ID     string    `json:"id"`
@@ -95,7 +104,8 @@ type Service struct {
 	startingUp bool // the startup restore is still waiting for gluetun
 	closed     bool // Close was called; no new goroutines may join wg
 	lastSwap   *SwapRecord
-	stateErr   string // last state-file write error, "" after a success
+	stateErr   string     // last state-file write error, "" after a success
+	retry      *RetryView // non-nil while a mismatch reconnect runs
 
 	// lifetime is canceled by Close; it bounds swaps that outlive the
 	// HTTP request that started them.
@@ -217,6 +227,8 @@ func (s *Service) StartSwap(id, by string) (<-chan error, error) {
 // swap applies loc and waits for the new exit. The caller holds swapMu.
 func (s *Service) swap(ctx context.Context, loc config.Location, by string) (err error) {
 	s.setSwapping(true)
+	// Read once per swap so a hot reload applies from the next swap on.
+	retries := s.cfg.Load().MismatchRetries()
 	result := metrics.ResultSuccess
 	log := s.log.With("location", loc.ID, "by", by)
 	log.Info("swap started", "countries", loc.Countries, "cities", loc.Cities)
@@ -229,6 +241,7 @@ func (s *Service) swap(ctx context.Context, loc config.Location, by string) (err
 		}
 		s.mu.Lock()
 		s.swapping = false
+		s.retry = nil
 		s.lastSwap = rec
 		s.mu.Unlock()
 	}()
@@ -280,19 +293,27 @@ func (s *Service) swap(ctx context.Context, loc config.Location, by string) (err
 	unchanged := strings.EqualFold(outcome, "settings left unchanged")
 	ip, werr := s.waitForTunnel(ctx, preIP, unchanged)
 	if werr != nil {
-		switch {
-		case errors.Is(werr, ErrTimeout):
-			result = metrics.ResultTimeout
-		case errors.Is(werr, ErrCanceled):
-			result = metrics.ResultCanceled
-		default:
-			result = metrics.ResultGluetunError
-		}
+		result = failureResult(werr)
 		return werr
 	}
-	if ip.Country != "" && !countryMatches(loc, ip.Country) {
+
+	// Some servers exit in another country than the one gluetun selected them
+	// for. gluetun picks a random matching server on every (re)start, so
+	// reconnecting usually lands elsewhere.
+	for attempt := 2; mismatched(loc, ip) && attempt <= 1+retries; attempt++ {
+		log.Info("exit country is not one of the location's countries; reconnecting for another server",
+			"exitCountry", ip.Country, "selected", loc.Countries, "attempt", attempt, "max", 1+retries)
+		s.setRetry(&RetryView{Attempt: attempt, Max: 1 + retries, Country: ip.Country})
+		s.metrics.MismatchRetries.Inc()
+		if ip, werr = s.reconnect(ctx, ip.IP); werr != nil {
+			result = failureResult(werr)
+			return werr
+		}
+	}
+	s.setRetry(nil)
+	if mismatched(loc, ip) {
 		log.Warn("exit country differs from the selected location; the provider may route this server elsewhere or the IP lookup may spell the country differently",
-			"exitCountry", ip.Country, "selected", loc.Countries)
+			"exitCountry", ip.Country, "selected", loc.Countries, "reconnects", retries)
 	}
 	log.Info("swap complete", "publicIp", ip.IP, "country", ip.Country, "city", ip.City)
 	return nil
@@ -332,6 +353,50 @@ func (s *Service) waitForTunnel(ctx context.Context, preIP string, unchanged boo
 		case <-ticker.C:
 		}
 	}
+}
+
+// mismatched reports whether the exit country is known and is not one of the
+// location's countries.
+func mismatched(loc config.Location, ip gluetun.PublicIP) bool {
+	return ip.Country != "" && !countryMatches(loc, ip.Country)
+}
+
+// failureResult maps a swap error to its exitswitch_swaps_total result.
+func failureResult(err error) string {
+	switch {
+	case errors.Is(err, ErrTimeout):
+		return metrics.ResultTimeout
+	case errors.Is(err, ErrCanceled):
+		return metrics.ResultCanceled
+	default:
+		return metrics.ResultGluetunError
+	}
+}
+
+// reconnect makes gluetun drop the current server and pick a new random one
+// among those matching the unchanged selection: PUT /v1/vpn/status stopped,
+// then running. Re-sending identical settings would be a no-op ("settings
+// left unchanged"). If the loop was not running (for example crashed), the
+// calls answer "already <status>" and gluetun's own retry loop reconnects,
+// so the tunnel wait applies either way.
+func (s *Service) reconnect(ctx context.Context, prevIP string) (gluetun.PublicIP, error) {
+	for _, st := range []string{gluetun.StatusStopped, gluetun.StatusRunning} {
+		outcome, err := s.gl.SetVPNStatus(ctx, st)
+		if err != nil {
+			if ctx.Err() != nil {
+				return gluetun.PublicIP{}, fmt.Errorf("%w: %w", ErrCanceled, err)
+			}
+			return gluetun.PublicIP{}, fmt.Errorf("%w: reconnecting: %w", ErrGluetun, err)
+		}
+		s.log.Debug("gluetun VPN status set", "requested", st, "outcome", outcome)
+	}
+	return s.waitForTunnel(ctx, prevIP, false)
+}
+
+func (s *Service) setRetry(r *RetryView) {
+	s.mu.Lock()
+	s.retry = r
+	s.mu.Unlock()
 }
 
 // refusal explains why gluetun's current settings rule out a country
@@ -572,6 +637,7 @@ type StatusView struct {
 	ExitCountryMismatch bool             `json:"exitCountryMismatch"`
 	GluetunError        string           `json:"gluetunError,omitempty"`
 	StateError          string           `json:"stateError,omitempty"`
+	Retry               *RetryView       `json:"retry"`
 	LastSwap            *SwapRecord      `json:"lastSwap"`
 }
 
@@ -579,6 +645,10 @@ type StatusView struct {
 func (s *Service) Status(ctx context.Context, user string) StatusView {
 	s.mu.Lock()
 	v := StatusView{User: user, Swapping: s.swapping, StateError: s.stateErr}
+	if s.retry != nil {
+		r := *s.retry
+		v.Retry = &r
+	}
 	if s.current != nil {
 		l := *s.current
 		v.Location = &l
