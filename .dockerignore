@@ -1,0 +1,21 @@
+# The image needs only go.mod/go.sum, cmd/ and internal/.
+.git
+.github
+.devcontainer
+.claude
+.vscode
+.idea
+docs
+examples
+**/testdata
+*.md
+.golangci.yml
+.pre-commit-config.yaml
+.gitignore
+.dockerignore
+Dockerfile
+/exitswitch
+*.out
+*.log
+.env
+.env.*

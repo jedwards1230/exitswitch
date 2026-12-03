@@ -1,0 +1,64 @@
+# PR review: calls the shared reusable workflow in
+# jedwards1230/release-workflows (claude-code-action with the public
+# jedwards1230-plugins marketplace + review-team plugin). The focus below is
+# appended to the reusable's base prompt.
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened, closed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  review:
+    if: github.event.action != 'closed'
+    uses: jedwards1230/release-workflows/.github/workflows/claude-pr-review.yml@9f6e82e1035f04e19bce5c78bbd750edac3b6ff5 # v1.13.2
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }} # preferred (subscription)
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }} # fallback (metered API)
+      LITELLM_CI_KEY: ${{ secrets.LITELLM_CI_KEY }}
+      LENS_TRACING_KEY: ${{ secrets.LENS_TRACING_KEY }}
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
+      LITELLM_CI_BASE_URL: ${{ secrets.LITELLM_CI_BASE_URL }}
+      LENS_CI_OTLP_ENDPOINT: ${{ secrets.LENS_CI_OTLP_ENDPOINT }}
+    with:
+      extra_plugins: |
+        go-quality@jedwards1230-plugins
+      focus: |
+        exitswitch is a small Go service that swaps the exit country of a
+        gluetun VPN container through gluetun's HTTP control API, behind an
+        identity header set by a trusted reverse proxy. Prioritize:
+        - Auth and request safety (internal/app/http.go): identity header and
+          allow list on every control route, the cross-site check
+          (Sec-Fetch-Site / Origin vs Host), the loopback Host check when no
+          identity header is configured, JSON content-type enforcement and body
+          limits. Only location ids from the config may reach gluetun; request
+          input must never be copied into the settings body.
+        - Secrets: GET /v1/vpn/settings returns VPN credentials. Only the
+          provider name and selection lists may be decoded, and that response
+          must never be logged, stored or rendered. The API key travels only in
+          the X-API-Key header, never in a query string.
+        - Swap semantics (internal/app/service.go): one swap at a time (409),
+          state persisted only after gluetun accepts the settings PUT (atomic
+          write), the tunnel wait, mismatch reconnects via PUT /v1/vpn/status,
+          and no goroutine leak or lost result on cancel/shutdown paths.
+        - Hot reload (internal/app/reload.go): an invalid config keeps the old
+          one; restart-only fields are logged, never applied live.
+        - Code/docs drift: a new config field, endpoint, status code or metric
+          must be documented in docs/CONTRACT.md and README.md in the same PR.
+        - When the diff touches Go, prioritize the go-quality:go-reviewer agent.
+        Do NOT re-flag gofmt/go vet/golangci-lint findings; CI owns those.
+
+  cancel-review:
+    if: github.event.action == 'closed'
+    permissions:
+      actions: write
+    uses: jedwards1230/release-workflows/.github/workflows/claude-pr-review-cancel.yml@9f6e82e1035f04e19bce5c78bbd750edac3b6ff5 # v1.13.2
+    with:
+      review_workflow: ${{ github.workflow }}

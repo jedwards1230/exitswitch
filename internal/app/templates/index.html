@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{{- if .Status.Swapping}}
+<meta http-equiv="refresh" content="3; url=/">
+{{- end}}
+<title>exitswitch</title>
+<style nonce="{{.Nonce}}">
+:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fafafa; --muted: #6b6b70; --card: #fff; --line: #d9d9de; --accent: #2457c5; --warn: #9a5b00; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --fg: #ececf0; --bg: #16161a; --muted: #a0a0a8; --card: #202026; --line: #3a3a42; --accent: #7ea2ff; --warn: #f0b45a; --bad: #ff8a80; } }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+main { max-width: 40rem; margin: 0 auto; }
+h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+.muted { color: var(--muted); font-size: .9rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+.msg { border-color: var(--warn); }
+.bad { color: var(--bad); }
+.warn { color: var(--warn); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: .5rem; }
+form { margin: 0; }
+button { width: 100%; padding: .6rem .8rem; font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { cursor: default; opacity: .6; }
+button.current { border-color: var(--accent); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+<h1>exitswitch</h1>
+<p class="muted">{{if .Status.User}}Signed in as {{.Status.User}}{{else}}No identity header configured{{end}}</p>
+
+{{- if .Message}}
+<div class="card msg" role="alert">{{.Message}}</div>
+{{- end}}
+
+<section class="card" aria-label="Current exit">
+<dl>
+<dt>Location</dt><dd>{{with .Status.Location}}{{.Label}} ({{.ID}}){{else}}unknown{{end}}{{if .Status.Swapping}} <span class="warn">— swap in progress…</span>{{end}}</dd>
+{{- with .Status.Retry}}
+<dt>Reconnecting</dt><dd class="warn">Exit landed in {{.Country}}, reconnecting for another server (attempt {{.Attempt}} of {{.Max}})</dd>
+{{- end}}
+<dt>VPN status</dt><dd>{{or .Status.VPNStatus "unknown"}}</dd>
+<dt>Public IP</dt><dd>{{or .Status.PublicIP "—"}}</dd>
+<dt>Exit country</dt><dd>{{or .Status.Country "—"}}{{with .Status.City}}, {{.}}{{end}}{{if .Status.ExitCountryMismatch}} <span class="warn">(differs from the selected location)</span>{{end}}</dd>
+{{- with .Status.LastSwap}}
+<dt>Last swap</dt><dd>{{.ID}}: {{.Result}}{{with .By}} by {{.}}{{end}} at {{.At.Format "2006-01-02 15:04:05 UTC"}}{{with .Error}}<br><span class="bad">{{.}}</span>{{end}}</dd>
+{{- end}}
+{{- with .Status.GluetunError}}
+<dt>gluetun</dt><dd class="bad">{{.}}</dd>
+{{- end}}
+</dl>
+</section>
+
+<section class="card" aria-label="Switch location">
+<div class="grid">
+{{- range .Locations}}
+<form method="post" action="/select">
+<input type="hidden" name="id" value="{{.ID}}">
+<button type="submit"{{if .Current}} class="current" aria-current="true"{{end}}{{if $.Status.Swapping}} disabled{{end}}>{{.Label}}</button>
+</form>
+{{- end}}
+</div>
+</section>
+</main>
+</body>
+</html>
