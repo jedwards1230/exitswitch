@@ -1,0 +1,356 @@
+# exitswitch service contract
+
+This is the authoritative description of exitswitch's configuration, HTTP surface,
+gluetun interaction and metrics. Every rule below is enforced by a test, named in
+the right-hand column or inline. Test names refer to functions under `internal/`
+and `cmd/` (`go test -run <Name> ./...`).
+
+## 1. Command line and environment
+
+| Input | Meaning | Default |
+|---|---|---|
+| `--config <path>` | YAML config file. The flag wins over the env var. | `$EXITSWITCH_CONFIG`, else `/etc/exitswitch/config.yaml` |
+| `--version` | Print the build version (`-ldflags "-X main.version=..."`, `dev` otherwise) and exit 0. | |
+| `EXITSWITCH_CONFIG` | Config path when `--config` is not given. | |
+| `EXITSWITCH_GLUETUN_APIKEY` | gluetun control-server API key. When set, sent as `X-API-Key` on every gluetun request. | unset: no key sent |
+
+Exit codes: `0` clean shutdown (SIGTERM/SIGINT) or `--version`, `1` startup or
+runtime error (invalid config, listener failure), `2` bad flags or positional
+arguments. Enforced by `TestRunFlags`.
+
+Logs are JSON (`log/slog`) on stderr. The API key and the body of gluetun's
+`GET /v1/vpn/settings` (which contains VPN credentials) are never logged
+(`TestStateRestoreOnStartup` asserts the fake's secret never reaches the logs).
+
+## 2. Configuration file
+
+```yaml
+listen: "127.0.0.1:8080"          # UI + JSON API
+opsListen: "0.0.0.0:9090"         # /healthz, /readyz, /metrics only; empty = off
+gluetun:
+  url: "http://127.0.0.1:8000"
+stateFile: "/var/lib/exitswitch/state.json"   # empty = no persistence
+auth:
+  identityHeader: "Tailscale-User-Login"
+  allow: []
+default: nl
+locations:
+  - id: nl
+    label: Netherlands
+    countries: ["Netherlands"]
+    cities: []
+```
+
+A complete example is [`examples/config.yaml`](../examples/config.yaml)
+(`TestExampleConfigIsValid` keeps it valid).
+
+| Field | Type | Rules | Reload |
+|---|---|---|---|
+| `listen` | `host:port` | Required. If `auth.identityHeader` is empty, the host must be loopback (`127.0.0.0/8`, `::1` or `localhost`); an empty host (`:8080`), `0.0.0.0`, `::` or any other address is refused and exitswitch does not start. | restart |
+| `opsListen` | `host:port` | Optional; empty disables the ops listener. Must differ from `listen`. | restart |
+| `gluetun.url` | URL | `http` or `https`, with a host; no credentials, query or fragment. A trailing `/` is trimmed; a path prefix is kept. Default `http://127.0.0.1:8000`. | restart |
+| `stateFile` | path | Optional; empty disables persistence. Its directory must exist and be writable. | restart |
+| `auth.identityHeader` | header name | Optional; `[A-Za-z0-9][A-Za-z0-9-]*`. | restart |
+| `auth.allow` | list of strings | Optional; entries must be non-empty. Matched case-insensitively. | hot |
+| `default` | location id | Required; must be one of `locations[].id`. | hot |
+| `locations` | list | At least one entry. | hot |
+| `locations[].id` | string | `^[a-z0-9][a-z0-9-]{0,31}$`, unique. | hot |
+| `locations[].label` | string | Optional; defaults to the id. | hot |
+| `locations[].countries` | list of strings | At least one non-empty entry. Sent verbatim to gluetun. | hot |
+| `locations[].cities` | list of strings | Optional; entries must be non-empty. Sent verbatim to gluetun. | hot |
+
+Strings are trimmed. Unknown keys are an error (the decoder runs with
+`KnownFields`), so a typo cannot silently disable a setting. The file may be at
+most 1 MiB and must be a regular file (symlinks are followed).
+
+Validation is enforced by `TestParseValid`, `TestParseDefaultsGluetunURL`,
+`TestParseInvalid`, `TestIsLoopback`, `TestLoadFile` and
+`TestRunRefusesUnauthenticatedNonLoopbackListen`.
+
+Country and city strings are the VPN provider's own names as gluetun knows them.
+A name gluetun does not know makes the swap fail with gluetun's 400 text, which
+lists the valid choices.
+
+### 2.1 gluetun settings exitswitch does not own
+
+exitswitch only ever sets `server_selection.countries` and
+`server_selection.cities`. gluetun ANDs every non-empty server filter, so the
+operator must **not** set any other server filter in gluetun when using exitswitch:
+`SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`, server numbers, or a fixed
+endpoint IP (`SERVER_IP` / `WIREGUARD_ENDPOINT_IP`). A stale filter ANDed with a
+new country matches no server; gluetun then reports `crashed` and keeps retrying,
+and the swap ends with `timeout`. Policy filters such as ISPs, categories and the
+`*_ONLY` toggles are left untouched; make sure every configured location has
+servers that satisfy them.
+
+The `custom` provider has no server list, so exitswitch refuses to swap when
+gluetun reports `provider.name: custom` (`TestSwapRefusedForCustomProvider`).
+
+## 3. Authorization
+
+When `auth.identityHeader` is set, every request on `listen` must carry exactly
+one non-empty value of that header (a trusted reverse proxy such as
+`tailscale serve` sets it). If `auth.allow` is non-empty the value must match an
+entry case-insensitively. Otherwise the response is **403** (JSON
+`{"error": ...}` under `/api/`, plain text elsewhere) and nothing reaches gluetun.
+The caller's login is shown on the page and returned as `user` in the status.
+Enforced by `TestAuthIdentityHeader`; an unset header on a loopback listen is
+covered by `TestNoIdentityHeaderOnLoopback`.
+
+The reverse proxy must strip any client-supplied copy of the header; exitswitch
+trusts it as given.
+
+## 4. Cross-site protection
+
+`POST /select` and `PUT /api/v1/location` reject cross-site requests with **403**:
+
+1. If `Sec-Fetch-Site` is present it must be `same-origin` or `none`.
+2. Otherwise, if `Origin` is present, its host must equal the request `Host`
+   (an identity-aware proxy such as `tailscale serve` forwards the original
+   `Host`, so this holds behind it).
+3. Requests with neither header (non-browser clients) are allowed.
+
+`PUT /api/v1/location` also requires `Content-Type: application/json`
+(parameters such as `charset` are allowed), else **415**. Request bodies are
+limited to 4 KiB. Enforced by `TestCrossSiteRequestsRejected` and
+`TestPutLocationRequestValidation`.
+
+## 5. Endpoints on `listen`
+
+All responses carry `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+no-referrer`, `X-Frame-Options: DENY`, `Cache-Control: no-store` and a CSP with
+`default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`.
+Unknown paths are 404 and wrong methods 405 (`TestRoutingAndMethods`). JSON
+errors have the shape `{"error":"<message>"}`.
+
+### `GET /`
+
+Server-rendered HTML (`html/template`): caller login, current location, gluetun
+VPN status, public IP, exit country and city, the last swap's result, and one
+`<form method="post" action="/select">` button per location. It needs no
+JavaScript: while a swap or the startup restore runs, the page carries
+`<meta http-equiv="refresh" content="3">` and the buttons are disabled. The only
+inline code is a `<style>` element authorized by a per-response CSP nonce
+(`style-src 'nonce-...'`). Enforced by `TestIndexPage` and
+`TestIndexPageEscapesIdentity`.
+
+### `POST /select`
+
+Form field `id`. Starts the swap in the background and answers **303** to `/`
+(`TestFormSwapRedirects`). Errors re-render the page with a visible message:
+**404** unknown id, **409** a swap is already in progress, **400** unreadable
+form, **503** shutting down, **403** auth or cross-site.
+
+### `GET /api/v1/status`
+
+```json
+{
+  "user": "alice",
+  "location": {"id": "jp", "label": "Japan (Tokyo)", "countries": ["Japan"], "cities": ["Tokyo"]},
+  "swapping": false,
+  "vpnStatus": "running",
+  "publicIp": "203.0.113.7",
+  "country": "Japan",
+  "city": "Tokyo",
+  "exitCountryMismatch": false,
+  "gluetunError": "gluetun GET /v1/vpn/status: ...",
+  "lastSwap": {"id": "jp", "result": "success", "error": "", "at": "2026-01-01T12:00:00Z", "by": "alice"}
+}
+```
+
+- `user`: the identity header value, `""` when auth is off.
+- `location`: the location exitswitch last applied or verified, or `null` when
+  unknown (before the startup restore settles, or after a failed first swap). It
+  keeps its last value even if a reload removes that location from the config.
+- `swapping`: a swap or the startup restore is running.
+- `vpnStatus`, `publicIp`, `country`, `city`: read live from gluetun
+  (`GET /v1/vpn/status`, `GET /v1/publicip/ip`, 3 s timeout each); empty when
+  gluetun cannot be reached, with `gluetunError` (omitted when empty) explaining
+  why. `country`/`city` come from gluetun's public-IP lookup, not the provider's
+  server list.
+- `exitCountryMismatch`: `true` when `country` loosely (case-insensitive,
+  substring either way) matches none of the location's countries. Informational
+  only; some providers route a server's traffic out of another country, and the
+  lookup service may spell names differently.
+- `lastSwap`: the most recent swap (including the startup restore), or `null`.
+  `result` is one of the values in §8; `error` is omitted when empty; `by` is
+  the login, `startup` for the restore, omitted when empty.
+
+Enforced by `TestStatusAndLocationsJSON` and `TestSwapExitCountryMismatch`.
+
+### `GET /api/v1/locations`
+
+```json
+{"current": "nl", "default": "nl", "locations": [
+  {"id": "nl", "label": "Netherlands", "countries": ["Netherlands"], "cities": []}
+]}
+```
+
+`current` is `""` when unknown. `countries` and `cities` are always arrays.
+Enforced by `TestStatusAndLocationsJSON` and `TestHotReloadValid`.
+
+### `PUT /api/v1/location`
+
+Request: `Content-Type: application/json`, body `{"id":"jp"}` (unknown fields and
+trailing data rejected). The call blocks until the swap finishes.
+
+| Status | When |
+|---|---|
+| 200 | Swap succeeded; body is the status object above. |
+| 400 | Malformed JSON, unknown field, trailing data, missing `id`, body over 4 KiB. |
+| 403 | Auth failure or cross-site request. |
+| 404 | `id` is not a configured location (nothing is sent to gluetun). |
+| 409 | Another swap, or the startup restore, is in progress. |
+| 415 | `Content-Type` is not `application/json`. |
+| 502 | gluetun rejected or failed the PUT (its text is in `error`), or gluetun uses the `custom` provider. |
+| 503 | exitswitch is shutting down. |
+| 504 | gluetun accepted the settings but the tunnel did not come up within the swap timeout (90 s). |
+
+Enforced by `TestSwapHappyPath`, `TestSwapGluetunError`,
+`TestSwapRefusedForCustomProvider`, `TestSwapTimeout`, `TestConcurrentSwapConflict`,
+`TestUnknownIDRejected` and `TestPutLocationRequestValidation`. If the client
+disconnects, the swap still completes in the background.
+
+## 6. Ops endpoints on `opsListen`
+
+| Path | Response |
+|---|---|
+| `GET /healthz` | 200 `ok` whenever the process serves HTTP. |
+| `GET /readyz` | 200 `ready` iff the config is loaded and the last gluetun probe (`GET /v1/vpn/status`, every 15 s and during the startup wait) succeeded; else 503. A 401 from gluetun counts as unreachable. |
+| `GET /metrics` | Prometheus exposition of a dedicated registry: the metrics in §8 plus Go runtime and process collectors. |
+
+The control API is never served here. Enforced by `TestOpsEndpoints`,
+`TestRunHealthzBeforeGluetun` and `TestRestoreWaitsForGluetunAndBlocksSwaps`.
+
+## 7. gluetun interaction
+
+All requests go to `gluetun.url` plus an exact path, never with a trailing slash
+or query string (gluetun routes on the raw request URI, so `?api_key=` breaks it).
+When `EXITSWITCH_GLUETUN_APIKEY` is set, every request carries
+`X-API-Key: <key>`. GETs time out after 10 s, the settings PUT after 60 s (it is
+synchronous in gluetun: stop, then start). Enforced by `TestAPIKeyHeader` and
+`TestSwapHappyPath`.
+
+| Route | Use |
+|---|---|
+| `GET /v1/vpn/status` | Readiness probe and swap polling. |
+| `GET /v1/publicip/ip` | Swap polling and status. |
+| `GET /v1/vpn/settings` | Only `provider.name` and `provider.server_selection.{countries,cities}` are decoded; the rest of the body (which contains credentials) is discarded and never logged, and error bodies from this route are dropped (`TestSelectionReadsOnlyTheServerSelection`, `TestSelectionErrorHidesBody`). Optional: if gluetun's auth config does not grant it, swaps and the restore still work. |
+| `PUT /v1/vpn/settings` | The swap. |
+
+A gluetun role for exitswitch therefore needs `GET /v1/vpn/status`,
+`GET /v1/publicip/ip` and `PUT /v1/vpn/settings`, plus optionally
+`GET /v1/vpn/settings`.
+
+### 7.1 The swap PUT
+
+Header `Content-Type: application/json` (and `X-API-Key` when configured). Body,
+built only from the validated config location, never from request input:
+
+```json
+{"provider":{"server_selection":{"countries":["Japan"],"cities":["Tokyo"]}}}
+```
+
+For a location without cities, `cities` is sent as an empty array so gluetun
+clears any previous city (an absent or `null` list would keep it):
+
+```json
+{"provider":{"server_selection":{"countries":["Netherlands"],"cities":[]}}}
+```
+
+No other field is sent. Any 2xx counts as accepted; the plain-text body
+(`running`, `crashed`, `settings left unchanged`, ...) is logged. A non-2xx is a
+failure and its text (truncated to 512 bytes, folded to one line) becomes the
+error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionErrors`.
+
+### 7.2 Swap sequence
+
+1. The id is looked up in the running config (404 if absent) and the swap lock
+   is taken without waiting (409 if held).
+2. `GET /v1/vpn/settings`; if it succeeds and reports the `custom` provider,
+   the swap is refused (`refused`). If it fails, the check is skipped.
+3. `GET /v1/publicip/ip` records the pre-swap IP (best effort).
+4. `PUT /v1/vpn/settings`. On failure: result `gluetun_error`, state untouched,
+   current location unchanged (`TestSwapGluetunError`).
+5. On a 2xx: the id is written to `stateFile` atomically (temp file in the same
+   directory, fsync, rename, directory fsync; content `{"id":"jp"}`), the
+   current location and `exitswitch_current_location` are updated
+   (`TestSaveLoadRoundTrip`). A state write failure is logged and does not fail
+   the swap.
+6. Poll `GET /v1/vpn/status` and `GET /v1/publicip/ip` every 1.5 s until the
+   status is `running` and `public_ip` is non-empty and either differs from the
+   pre-swap IP or was seen empty since the PUT (gluetun clears it on stop). When
+   gluetun answered `settings left unchanged` there is no restart, so any
+   running state with an IP counts (`TestSwapSettingsLeftUnchanged`). The wait
+   is bounded by 90 s (`timeout`, `TestSwapTimeout`). The IP rule is enforced by
+   `TestSwapWaitsForTheNewTunnel`.
+7. If the exit `country` matches none of the location's countries, a warning is
+   logged and `exitCountryMismatch` is set; the swap still succeeds.
+
+## 8. Metrics
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `exitswitch_current_location` | gauge | `location` | 1 for the location last applied or verified, 0 for every other configured location. |
+| `exitswitch_swaps_total` | counter | `result` | Swaps by result: `success`, `gluetun_error`, `timeout`, `refused` (custom provider), `canceled` (shutdown during a swap). All are pre-initialized to 0. Includes the startup restore when it sends a PUT. |
+| `exitswitch_config_reload_failures_total` | counter | | Reloads rejected because the file was unreadable or invalid. Counted once per distinct bad content (or once per run of read errors). |
+| `exitswitch_gluetun_reachable` | gauge | | 1 if the last gluetun probe succeeded, else 0. |
+
+Enforced by `TestSwapHappyPath`, `TestSwapGluetunError`, `TestSwapTimeout`,
+`TestSwapRefusedForCustomProvider`, `TestHotReloadInvalidKeepsOldConfig` and
+`TestOpsEndpoints`.
+
+## 9. Startup
+
+1. Load and validate the config; any error exits 1.
+2. Start the ops listener (if configured), then the UI/API listener, so
+   `/healthz` answers within seconds even when gluetun is down and `/readyz`
+   stays 503 until gluetun answers (`TestRunHealthzBeforeGluetun`).
+3. In the background, holding the swap lock (user swaps get 409, the page shows
+   a swap in progress):
+   1. Probe gluetun with exponential backoff (1 s doubling to 30 s) until it
+      answers.
+   2. Choose the desired location: the `stateFile` id if it names a configured
+      location, otherwise `default` (also when the file is missing, malformed or
+      persistence is disabled).
+   3. `GET /v1/vpn/settings`. If gluetun's countries and cities already equal
+      the desired location's (set equality, case-insensitive; an absent and an
+      empty city list are equal), nothing is sent. If it reports the `custom`
+      provider, nothing is sent and an error is logged. If the read fails (for
+      example 401 because the role does not grant it), a warning is logged and
+      the location is applied anyway.
+   4. Otherwise apply it with the swap sequence of §7.2 (`by: "startup"`).
+
+Enforced by `TestStateRestoreOnStartup` and
+`TestRestoreWaitsForGluetunAndBlocksSwaps`.
+
+## 10. Hot reload
+
+Every 10 s exitswitch stats and reads the config path (following symlinks, so a
+Kubernetes ConfigMap `..data` swap is seen) and compares the SHA-256 of the
+content with the last one seen. The content hash is authoritative; mtime is not
+used. On a change:
+
+- Invalid or unreadable: the running config is kept, an error is logged and
+  `exitswitch_config_reload_failures_total` is incremented
+  (`TestHotReloadInvalidKeepsOldConfig`, `TestHotReloadMissingFile`).
+- Valid: `locations`, `default` and `auth.allow` take effect immediately
+  (`TestHotReloadValid`, `TestHotReloadConfigMapSymlinkSwap`).
+- A changed `listen`, `opsListen`, `gluetun.url`, `stateFile` or
+  `auth.identityHeader` is logged as `restart required` with the field name, and
+  the running value is kept (`TestHotReloadRestartRequiredFieldsNotApplied`).
+
+A reload never triggers a swap. If the current location is removed it stays
+current (and in `exitswitch_current_location`) until the next swap.
+
+## 11. Shutdown
+
+On SIGTERM or SIGINT, in-flight swaps are canceled (result `canceled`, blocked
+`PUT /api/v1/location` callers get 503), then both servers shut down gracefully
+within 10 s.
+
+## 12. Runtime environment
+
+exitswitch runs as a non-root user (uid 65532) with a read-only root
+filesystem. It writes only the `stateFile` (and a temporary file beside it) and
+needs no other writable path.

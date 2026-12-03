@@ -1,0 +1,183 @@
+package gluetun
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestSelectionBody(t *testing.T) {
+	tests := []struct {
+		name              string
+		countries, cities []string
+		want              string
+	}{
+		{"nil cities become an empty list", []string{"Netherlands"}, nil, `{"provider":{"server_selection":{"countries":["Netherlands"],"cities":[]}}}`},
+		{"empty cities stay an empty list", []string{"Canada"}, []string{}, `{"provider":{"server_selection":{"countries":["Canada"],"cities":[]}}}`},
+		{"cities are sent", []string{"Japan"}, []string{"Tokyo"}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":["Tokyo"]}}}`},
+		{"multiple countries", []string{"Sweden", "Netherlands"}, nil, `{"provider":{"server_selection":{"countries":["Sweden","Netherlands"],"cities":[]}}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SelectionBody(tc.countries, tc.cities)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("body = %s\nwant   %s", got, tc.want)
+			}
+		})
+	}
+}
+
+type recorded struct {
+	method, uri, apiKey, contentType, body string
+}
+
+func newServer(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) (*httptest.Server, func() []recorded) {
+	t.Helper()
+	var mu sync.Mutex
+	var reqs []recorded
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, recorded{r.Method, r.RequestURI, r.Header.Get("X-API-Key"), r.Header.Get("Content-Type"), string(b)})
+		mu.Unlock()
+		handler(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []recorded {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]recorded(nil), reqs...)
+	}
+}
+
+func TestAPIKeyHeader(t *testing.T) {
+	for _, key := range []string{"", "s3cret"} {
+		t.Run("key="+key, func(t *testing.T) {
+			srv, reqs := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case PathVPNStatus:
+					_, _ = io.WriteString(w, `{"status":"running"}`)
+				case PathPublicIP:
+					_, _ = io.WriteString(w, `{"public_ip":"203.0.113.9","country":"Sweden"}`)
+				default:
+					_, _ = io.WriteString(w, "running")
+				}
+			})
+			// A trailing slash on the base URL must not leak into paths.
+			c := New(srv.URL+"/", key)
+			ctx := t.Context()
+			if s, err := c.Status(ctx); err != nil || s != "running" {
+				t.Fatalf("Status = %q, %v", s, err)
+			}
+			if ip, err := c.PublicIP(ctx); err != nil || ip.IP != "203.0.113.9" || ip.Country != "Sweden" {
+				t.Fatalf("PublicIP = %+v, %v", ip, err)
+			}
+			if out, err := c.SetSelection(ctx, []string{"Sweden"}, nil); err != nil || out != "running" {
+				t.Fatalf("SetSelection = %q, %v", out, err)
+			}
+			wantURIs := []string{PathVPNStatus, PathPublicIP, PathVPNSettings}
+			got := reqs()
+			for i, r := range got {
+				if r.uri != wantURIs[i] {
+					t.Errorf("request %d URI = %q, want %q (exact path, no query)", i, r.uri, wantURIs[i])
+				}
+				if r.apiKey != key {
+					t.Errorf("request %d X-API-Key = %q, want %q", i, r.apiKey, key)
+				}
+			}
+			if put := got[2]; put.method != http.MethodPut || put.contentType != "application/json" ||
+				put.body != `{"provider":{"server_selection":{"countries":["Sweden"],"cities":[]}}}` {
+				t.Errorf("PUT = %+v", put)
+			}
+		})
+	}
+}
+
+func TestSetSelectionErrors(t *testing.T) {
+	long := "the country specified is not valid: " + strings.Repeat("x", 2000)
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		wantText string
+	}{
+		{"validation error text is surfaced", http.StatusBadRequest, "the country specified is not valid: Atlantis\n", "HTTP 400: the country specified is not valid: Atlantis"},
+		{"long text is truncated", http.StatusBadRequest, long, "HTTP 400: the country specified is not valid: xxx"},
+		{"unauthorized", http.StatusUnauthorized, "Unauthorized\n", "HTTP 401: Unauthorized"},
+		{"newlines are folded", http.StatusBadRequest, "line one\nline two", "line one line two"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			_, err := New(srv.URL, "").SetSelection(t.Context(), []string{"Japan"}, nil)
+			var he *HTTPError
+			if !errors.As(err, &he) || he.StatusCode != tc.status {
+				t.Fatalf("err = %v, want an *HTTPError with status %d", err, tc.status)
+			}
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("err = %q, want it to contain %q", err, tc.wantText)
+			}
+			if len(he.Body) > maxErrorBody {
+				t.Errorf("error body is %d bytes, want at most %d", len(he.Body), maxErrorBody)
+			}
+		})
+	}
+}
+
+func TestSetSelectionTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv, _ := newServer(t, func(http.ResponseWriter, *http.Request) { <-release })
+	defer close(release)
+	c := New(srv.URL, "", WithTimeouts(time.Second, 20*time.Millisecond))
+	if _, err := c.SetSelection(t.Context(), []string{"Japan"}, nil); err == nil {
+		t.Fatal("SetSelection should time out")
+	}
+}
+
+func TestSelectionReadsOnlyTheServerSelection(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"type":"wireguard","provider":{"name":"examplevpn","server_selection":`+
+			`{"countries":["Japan"],"cities":["Tokyo"],"hostnames":["h1"]}},"wireguard":{"private_key":"secret"}}`)
+	})
+	sel, err := New(srv.URL, "").Selection(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel.Provider != "examplevpn" || len(sel.Countries) != 1 || sel.Countries[0] != "Japan" || sel.Cities[0] != "Tokyo" {
+		t.Errorf("Selection = %+v", sel)
+	}
+}
+
+func TestSelectionErrorHidesBody(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "something that must not be echoed", http.StatusForbidden)
+	})
+	_, err := New(srv.URL, "").Selection(t.Context())
+	if err == nil || strings.Contains(err.Error(), "must not be echoed") || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("err = %v, want the status without the body", err)
+	}
+}
+
+func TestGetErrors(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "not json")
+	})
+	if _, err := New(srv.URL, "").Status(t.Context()); err == nil || !strings.Contains(err.Error(), "decoding") {
+		t.Errorf("Status with a bad body = %v", err)
+	}
+	srv.Close()
+	if _, err := New(srv.URL, "").PublicIP(t.Context()); err == nil {
+		t.Error("PublicIP against a closed server should fail")
+	}
+}

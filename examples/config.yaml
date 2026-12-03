@@ -1,0 +1,49 @@
+# Example exitswitch configuration. Every field is described in docs/CONTRACT.md.
+
+# UI + JSON API. Keep it on loopback and publish it through an identity-aware
+# reverse proxy (for example `tailscale serve`) running in the same pod.
+# Restart required to change.
+listen: "127.0.0.1:8080"
+
+# /healthz, /readyz and /metrics only. Optional; empty disables it.
+# Restart required to change.
+opsListen: "0.0.0.0:9090"
+
+gluetun:
+  # gluetun's HTTP control server. Restart required to change.
+  # The API key, if gluetun requires one, comes from EXITSWITCH_GLUETUN_APIKEY.
+  url: "http://127.0.0.1:8000"
+
+# Last chosen location id, restored on startup. Empty disables persistence.
+# Restart required to change.
+stateFile: "/var/lib/exitswitch/state.json"
+
+auth:
+  # Header set by the trusted reverse proxy to the caller's login.
+  # Restart required to change.
+  identityHeader: Tailscale-User-Login
+  # Logins allowed to use the UI and API (case-insensitive). Empty allows any
+  # request that carries the identity header. Hot-reloaded.
+  allow: []
+
+# Location applied when there is no valid persisted choice. Hot-reloaded.
+default: nl
+
+# Selectable exits. Hot-reloaded. countries/cities are the VPN provider's own
+# names as gluetun knows them; a wrong name makes gluetun answer 400 with the
+# list of valid choices.
+locations:
+  - id: nl
+    label: Netherlands
+    countries: ["Netherlands"]
+    cities: []
+  - id: jp
+    label: Japan (Tokyo)
+    countries: ["Japan"]
+    cities: ["Tokyo"]
+  - id: ca
+    label: Canada
+    countries: ["Canada"]
+  - id: se
+    label: Sweden
+    countries: ["Sweden"]
