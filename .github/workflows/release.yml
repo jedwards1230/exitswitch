@@ -1,0 +1,295 @@
+# Release on push to main: publishes the multi-arch container image.
+#
+# Releases are opt-in. A merged PR carrying semver:major|minor|patch cuts that
+# release; with no semver label (or semver:none) nothing is released. A push
+# with no associated PR (a direct push) releases nothing. Unreadable labels
+# fail the run instead (nothing is released; re-run it), so an intended
+# release is never skipped silently.
+#
+# workflow_dispatch releases the chosen bump_type, or previews it with dry_run.
+# A real run must be dispatched from main and fails otherwise; a dry run may
+# come from any branch (e.g. to preview a change to this file). Before the
+# first vX.Y.Z tag a real bump_type=patch dispatch fails rather than cut
+# v0.0.1: pick minor for v0.1.0, or major (a dry run only warns).
+#
+# A release delegates version/tag/AI-notes to the shared
+# jedwards1230/release-workflows ai-release.yml reusable (create_release:
+# false), then builds and pushes the multi-arch image to GHCR from the tagged
+# ref, and finally creates the GitHub Release with an install snippet
+# prepended to the decoded AI body. Every job after detect is gated on its
+# `release` output.
+
+name: Release
+
+run-name: >-
+  ${{
+    github.event_name == 'workflow_dispatch'
+      && format('Release: {0}{1}',
+           inputs.dry_run && 'dry-run ' || '',
+           inputs.bump_type)
+      || format('Release: {0}', github.event.head_commit.message || github.sha)
+  }}
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Version bump type"
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+      dry_run:
+        description: "Dry run — compute version and preview notes without tagging or publishing"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# Least privilege: nothing at the top level; each job asks for what it needs.
+permissions: {}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  detect:
+    name: Detect bump type
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read # PR labels are read through the issues endpoint
+      pull-requests: read
+    outputs:
+      bump_type: ${{ steps.bump.outputs.type }}
+      release: ${{ steps.bump.outputs.release }}
+      dry_run: ${{ steps.bump.outputs.dry_run }}
+    steps:
+      - name: Determine bump type
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          no_release() {
+            echo "::notice::$1 -- no release"
+            {
+              echo "type=patch"
+              echo "release=false"
+              echo "dry_run=false"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "## Release decision"
+              echo ""
+              echo "$1 -- no release."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          # workflow_dispatch: use the provided inputs.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # A real dispatch tags and pushes :latest from the ref it runs on,
+            # so it must run on main. A dry run publishes nothing (every job
+            # after detect skips publishing on dry_run), so any branch may
+            # preview.
+            if [ "$INPUT_DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::A real release must be dispatched from main, not ${GITHUB_REF}; nothing was released. Dispatch it from main, or tick dry_run to preview from this branch"
+              exit 1
+            fi
+
+            # The first version is a choice, so before any vX.Y.Z tag a patch
+            # (v0.0.1) is refused. If the tags cannot be listed, assume one
+            # exists.
+            HAS_RELEASE=true
+            if TAGS=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/v" --paginate --jq '.[].ref' 2>/dev/null); then
+              printf '%s\n' "$TAGS" | grep -qE '^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' || HAS_RELEASE=false
+            else
+              echo "::warning::Could not list tags; assuming a release already exists"
+            fi
+            if [ "$HAS_RELEASE" = false ] && [ "$INPUT_BUMP_TYPE" = patch ]; then
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                echo "::warning::No vX.Y.Z release exists yet: a real run with bump_type=patch would be refused rather than cut v0.0.1. Pick minor for v0.1.0, or major"
+              else
+                echo "::error::No vX.Y.Z release exists yet, so bump_type=patch would cut v0.0.1; nothing was released. Re-run with bump_type=minor for v0.1.0, or major"
+                exit 1
+              fi
+            fi
+            {
+              echo "type=${INPUT_BUMP_TYPE}"
+              echo "release=true"
+              if [ "$INPUT_DRY_RUN" = "true" ]; then echo "dry_run=true"; else echo "dry_run=false"; fi
+            } >> "$GITHUB_OUTPUT"
+            echo "## Release decision: dispatched ${INPUT_BUMP_TYPE} (dry_run=${INPUT_DRY_RUN:-false})" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # push event: find the merged PR (retry -- the GitHub API may not
+          # have the merge commit indexed yet).
+          PR=""
+          for attempt in 1 2 3; do
+            PR=$(gh api "repos/${GH_REPO}/commits/${GITHUB_SHA}/pulls" 2>/dev/null \
+              | jq -r --arg sha "$GITHUB_SHA" \
+                '[.[] | select(.merge_commit_sha == $sha)][0].number // empty' 2>/dev/null || echo "")
+            [ -n "$PR" ] && break
+            echo "Attempt ${attempt}: no PR found for ${GITHUB_SHA}, retrying in 5s..."
+            sleep 5
+          done
+          [ -n "$PR" ] || no_release "No merged PR found for ${GITHUB_SHA} (direct push?)"
+
+          # Unreadable labels fail closed: a red run is noticed, and a re-run
+          # reads the labels again.
+          if ! LABELS=$(gh api "repos/${GH_REPO}/issues/${PR}" --jq '.labels[].name' 2>/dev/null); then
+            echo "::error::Could not read labels for PR #${PR}; nothing was released. Re-run this workflow to read them again"
+            exit 1
+          fi
+          echo "Labels for PR #${PR}: $(printf '%s\n' "${LABELS:-<none>}" | paste -sd, -)"
+
+          # The highest semver label wins; semver:none or no label means no
+          # release.
+          TYPE=""
+          if grep -qx 'semver:major' <<< "$LABELS"; then TYPE="major"
+          elif grep -qx 'semver:minor' <<< "$LABELS"; then TYPE="minor"
+          elif grep -qx 'semver:patch' <<< "$LABELS"; then TYPE="patch"
+          fi
+          [ -n "$TYPE" ] || no_release "PR #${PR} has no semver:major|minor|patch label"
+
+          {
+            echo "type=${TYPE}"
+            echo "release=true"
+            echo "dry_run=false"
+          } >> "$GITHUB_OUTPUT"
+          echo "## Release decision: PR #${PR} releases as ${TYPE}" >> "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: Tag & Generate Notes
+    needs: [detect]
+    if: needs.detect.outputs.release == 'true'
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: jedwards1230/release-workflows/.github/workflows/ai-release.yml@b185a6e7822f9c36822ed8e89e77b3d0fe229f96 # v1.12.0
+    with:
+      service_name: exitswitch
+      service_description: "a small Go service and web page that hot-swaps the exit location of a gluetun VPN container through gluetun's HTTP control API"
+      bump_type: ${{ needs.detect.outputs.bump_type }}
+      dry_run: ${{ needs.detect.outputs.dry_run == 'true' }}
+      create_release: false
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  build:
+    name: Build and Push Image
+    needs: [detect, prepare]
+    if: needs.detect.outputs.release == 'true' && needs.detect.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      # No QEMU: the builder stage cross-compiles natively and the distroless
+      # runtime stage has no RUN step.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Create GitHub Release
+    needs: [detect, prepare, build]
+    if: needs.detect.outputs.release == 'true' && needs.detect.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Compose release body (install snippet + AI notes)
+        env:
+          BODY_B64: ${{ needs.prepare.outputs.release_body }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # ai-release.yml emits a base64-encoded body; decode before use.
+          echo "$BODY_B64" | base64 -d > /tmp/ai_body.md
+
+          # Prepend the install snippet so consumers see "how do I get this?"
+          # before the AI summary + commit list.
+          {
+            echo "## Install"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+            echo '```'
+            echo ""
+            echo "Images: \`linux/amd64\`, \`linux/arm64\`. The config schema and a Kubernetes sidecar example are in the [README](${REPO_URL}#readme)."
+            echo ""
+            echo "---"
+            echo ""
+          } > /tmp/release_body.md
+          cat /tmp/ai_body.md >> /tmp/release_body.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Release ${{ needs.prepare.outputs.version }}
+          body_path: /tmp/release_body.md
+          make_latest: true
+
+      - name: Write workflow summary
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUMP_TYPE: ${{ needs.detect.outputs.bump_type }}
+        run: |
+          {
+            echo "## Release ${TAG}"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Version | ${VERSION} |"
+            echo "| Image | \`${REGISTRY}/${IMAGE_NAME}:${VERSION}\` |"
+            echo "| Platforms | linux/amd64, linux/arm64 |"
+            echo "| Bump | ${BUMP_TYPE} |"
+          } >> "$GITHUB_STEP_SUMMARY"

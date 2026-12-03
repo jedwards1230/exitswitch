@@ -1,0 +1,204 @@
+# CI: Go tests/vet/lint, a no-push multi-arch image build with a container
+# smoke check, and the pre-commit hooks. The final `CI` job is the single
+# required status check.
+name: CI
+
+run-name: "CI: ${{ github.event.pull_request.title || github.ref_name }}"
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Run tests
+        run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Write coverage summary
+        run: |
+          coverage=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')
+          echo "## Test coverage: ${coverage}" >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      # The version is pinned here and in CONTRIBUTING.md; bump both together.
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.14.0
+
+      - name: Check go mod tidy
+        run: go mod tidy && git diff --exit-code go.mod go.sum
+
+      # The release image is multi-arch; catch an arm64-only build break here
+      # without waiting for the Docker job.
+      - name: Cross-compile for linux/arm64
+        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/exitswitch
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # No QEMU: the builder stage cross-compiles natively and the distroless
+      # runtime stage has no RUN step, so arm64 never executes on this host.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Both release platforms, exactly as release.yml builds them. A
+      # multi-platform result cannot be loaded into the local daemon, so the
+      # smoke test below loads a separate linux/amd64 build from the cache.
+      - name: Build image for linux/amd64 and linux/arm64 (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Load the linux/amd64 image for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          platforms: linux/amd64
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+          tags: exitswitch:ci
+          cache-from: type=gha
+
+      - name: Smoke-test the image (nonroot, read-only root, no capabilities)
+        env:
+          WANT_VERSION: ci-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          # The image's own USER must be the distroless nonroot uid.
+          user=$(docker image inspect --format '{{.Config.User}}' exitswitch:ci)
+          [ "$user" = "65532:65532" ] || fail "image runs as '${user}', want 65532:65532"
+
+          # --version must print the version stamped in by -ldflags -X main.version.
+          got=$(docker run --rm --read-only --cap-drop ALL exitswitch:ci --version)
+          grep -qF "$WANT_VERSION" <<< "$got" \
+            || fail "--version printed '${got}', want it to contain ${WANT_VERSION}"
+
+          # Start it with a minimal config and no gluetun: /healthz (process
+          # alive) must answer, /readyz (gluetun reachable) must not be 200.
+          cfg=$(mktemp -d)
+          cat > "${cfg}/config.yaml" <<'EOF'
+          listen: "127.0.0.1:8080"
+          opsListen: "0.0.0.0:9090"
+          gluetun:
+            url: "http://127.0.0.1:8000"
+          stateFile: ""
+          auth:
+            identityHeader: "X-Forwarded-User"
+          default: nl
+          locations:
+            - id: nl
+              label: Netherlands
+              countries: ["Netherlands"]
+          EOF
+          chmod -R a+rX "$cfg"
+          trap 'docker logs smoke 2>&1 || true; docker rm -f smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name smoke --read-only --cap-drop ALL \
+            -p 127.0.0.1:9090:9090 \
+            -v "${cfg}/config.yaml:/etc/exitswitch/config.yaml:ro" \
+            exitswitch:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:9090/healthz >/dev/null || fail "/healthz did not answer"
+          ready=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9090/readyz)
+          [ "$ready" != 200 ] || fail "/readyz answered 200 with gluetun unreachable"
+
+          {
+            echo "## Image smoke test"
+            echo ""
+            echo "| Check | Result |"
+            echo "|-------|--------|"
+            echo "| user | ${user} |"
+            echo "| --version | ${got} |"
+            echo "| /healthz | ok (read-only root, no capabilities) |"
+            echo "| /readyz without gluetun | ${ready} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Runs the hooks in .pre-commit-config.yaml, which would otherwise be
+  # advisory: a change made in the web editor, with --no-verify, or by a tool
+  # that skips hooks would pass every other job.
+  pre-commit:
+    name: pre-commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # pipx is preinstalled on GitHub-hosted runners and avoids the
+      # externally-managed-environment error of a bare `pip install`.
+      - name: Install pre-commit
+        run: pipx install pre-commit
+
+      - name: Run hooks
+        run: pre-commit run --all-files --show-diff-on-failure
+
+  # Gate job: the single required status check for branch protection.
+  ci:
+    name: CI
+    if: always()
+    needs: [test, lint, docker, pre-commit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: ${RESULTS}"
+          echo "## CI gate: ${RESULTS}" >> "$GITHUB_STEP_SUMMARY"
+          for r in ${RESULTS}; do
+            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
+              echo "::error::A required job did not succeed (${r})"
+              exit 1
+            fi
+          done
+          echo "All checks passed"
