@@ -29,11 +29,18 @@ type State struct {
 	Provider  string
 	Countries []string
 	Cities    []string
+	// VPN is the server_selection.vpn type GET /v1/vpn/settings reports.
+	VPN string
 	// Regions, Hostnames and Names are extra server filters reported by
-	// GET /v1/vpn/settings (exitswitch refuses to swap when any is set).
+	// GET /v1/vpn/settings (exitswitch refuses to swap when any is set,
+	// except Hostnames and Names when it manages them). A PUT that carries
+	// hostnames or names replaces them.
 	Regions   []string
 	Hostnames []string
 	Names     []string
+	// Only holds server_selection *_only toggles by their JSON name (for
+	// example "port_forward_only"), reported by GET /v1/vpn/settings.
+	Only map[string]bool
 	// VPNStatus is reported by GET /v1/vpn/status.
 	VPNStatus string
 	// IP, Country and City are reported by GET /v1/publicip/ip.
@@ -106,6 +113,7 @@ func New() *Fake {
 		StatusPutStarted: make(chan struct{}, 16),
 		st: State{
 			Provider:  "examplevpn",
+			VPN:       "wireguard",
 			Countries: []string{"Netherlands"},
 			VPNStatus: "running",
 			IP:        "203.0.113.1",
@@ -197,14 +205,19 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, http.StatusText(st.SettingsGetStatus), st.SettingsGetStatus)
 			return
 		}
+		sel := map[string]any{
+			"vpn":       st.VPN,
+			"countries": st.Countries, "cities": st.Cities,
+			"regions": st.Regions, "hostnames": st.Hostnames, "names": st.Names,
+		}
+		for k, v := range st.Only {
+			sel[k] = v
+		}
 		writeJSON(w, map[string]any{
-			"type": "wireguard",
+			"type": st.VPN,
 			"provider": map[string]any{
-				"name": st.Provider,
-				"server_selection": map[string]any{
-					"countries": st.Countries, "cities": st.Cities,
-					"regions": st.Regions, "hostnames": st.Hostnames, "names": st.Names,
-				},
+				"name":             st.Provider,
+				"server_selection": sel,
 			},
 			"wireguard": map[string]any{"private_key": "fake-secret-private-key"},
 		})
@@ -259,6 +272,8 @@ func (f *Fake) servePut(w http.ResponseWriter, body []byte, st State) {
 			ServerSelection struct {
 				Countries []string `json:"countries"`
 				Cities    []string `json:"cities"`
+				Hostnames []string `json:"hostnames"`
+				Names     []string `json:"names"`
 			} `json:"server_selection"`
 		} `json:"provider"`
 	}
@@ -266,26 +281,35 @@ func (f *Fake) servePut(w http.ResponseWriter, body []byte, st State) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	outcome := f.apply(patch.Provider.ServerSelection.Countries, patch.Provider.ServerSelection.Cities)
+	ss := patch.Provider.ServerSelection
+	outcome := f.apply(ss.Countries, ss.Cities, ss.Hostnames, ss.Names)
 	if st.PutHang != nil {
 		<-st.PutHang
 	}
 	_, _ = io.WriteString(w, outcome)
 }
 
-// apply stores a new selection and simulates the VPN restart.
-func (f *Fake) apply(countries, cities []string) string {
+// apply stores a new selection like gluetun's patch (an absent or null list
+// keeps the current one, any array replaces it) and simulates the VPN
+// restart, unless nothing changed.
+func (f *Fake) apply(countries, cities, hostnames, names []string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if sliceEqual(f.st.Countries, countries) && sliceEqual(f.st.Cities, cities) {
+	patched := func(cur, next []string) []string {
+		if next == nil {
+			return cur
+		}
+		return next
+	}
+	countries = patched(f.st.Countries, countries)
+	cities = patched(f.st.Cities, cities)
+	hostnames = patched(f.st.Hostnames, hostnames)
+	names = patched(f.st.Names, names)
+	if sliceEqual(f.st.Countries, countries) && sliceEqual(f.st.Cities, cities) &&
+		sliceEqual(f.st.Hostnames, hostnames) && sliceEqual(f.st.Names, names) {
 		return "settings left unchanged"
 	}
-	if countries != nil {
-		f.st.Countries = countries
-	}
-	if cities != nil {
-		f.st.Cities = cities
-	}
+	f.st.Countries, f.st.Cities, f.st.Hostnames, f.st.Names = countries, cities, hostnames, names
 	f.connect()
 	return "running"
 }

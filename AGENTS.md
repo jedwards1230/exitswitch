@@ -36,9 +36,11 @@ go run ./cmd/exitswitch --version
    countries and cities sent to gluetun come from the config entry, never from request
    input. Unknown ids are rejected before any gluetun call.
 2. **Partial settings, minimal reads.** The swap PUT carries only server-selection
-   countries and cities. Never write back gluetun's full settings: that round-trips
+   countries and cities, plus hostnames and names when `gluetun.serversFile` is set (computed
+   from gluetun's server list, never from request input). Never write back gluetun's full settings: that round-trips
    provider credentials and clobbers settings exitswitch does not own. Reads of
-   `GET /v1/vpn/settings` decode only the provider name and selection, and neither that
+   `GET /v1/vpn/settings` decode only the provider name and selection (VPN type,
+   filters, `*_only` toggles), and neither that
    body nor its error body is ever logged.
 3. **Persist only after gluetun accepts.** `stateFile` is written (atomically) only once
    gluetun has accepted the settings request, so a failed swap never becomes the
@@ -48,7 +50,8 @@ go run ./cmd/exitswitch --version
    gluetun), it never queues. `Start` takes the lock for the restore before the control
    listener serves.
 5. **Reload never changes listeners or identity.** Hot reload applies `locations`,
-   `default`, `auth.allow` and `swap.mismatchRetries` only. `listen`, `opsListen`, `gluetun.url`, `stateFile`
+   `default`, `auth.allow`, `swap.mismatchRetries` and `swap.exclude` only. `listen`,
+   `opsListen`, `gluetun.url`, `gluetun.serversFile`, `stateFile`
    and `auth.identityHeader` changes are logged as "restart required" and ignored; an
    invalid config keeps the old one.
 6. **No identity header, no public listener.** With `auth.identityHeader` empty the
@@ -90,6 +93,16 @@ go run ./cmd/exitswitch --version
   retry), stop and start the loop with `PUT /v1/vpn/status` (`stopped`, then
   `running`). Both answer `already <status>` instead of acting when the loop is not
   in the expected state (for example crashed), so always wait on the tunnel after.
+- **gluetun never excludes special servers.** Its `*_ONLY` toggles narrow a selection
+  to Tor, Secure Core or free servers; nothing keeps them out, so a country can land
+  on a Tor exit elsewhere. The only lever is the hostnames and names filters (ANDed
+  with the countries), which is why server filtering sends the allowed hostnames and
+  why a fallback must send `"hostnames":[]`, not omit it: a stale allow-list from the
+  old location ANDed with the new country matches nothing.
+- **Secure Core entries share hostnames.** A Secure Core entry reuses the hostname of
+  the server it exits through (different server name and entry IPs), so a hostname
+  allow-list alone still lets gluetun pick it. `serverlist.Select` then adds the
+  allowed server names; never drop that step to "simplify" the payload.
 - **A failed settings PUT may still have switched.** gluetun applies settings on its own
   context, so a lost response (timeout, transport error, shutdown) is followed by a
   re-read of the selection; only a non-2xx answer is a definite rejection.

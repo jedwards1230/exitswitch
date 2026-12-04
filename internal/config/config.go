@@ -60,6 +60,11 @@ type Config struct {
 type Gluetun struct {
 	// URL is the base URL of gluetun's control server. Restart required to change.
 	URL string `yaml:"url"`
+	// ServersFile is the path of gluetun's server list (servers.json, under
+	// gluetun's /gluetun directory). When set, every swap also sends the
+	// hostnames of the location's servers that swap.exclude allows. Empty
+	// disables server filtering. Restart required to change.
+	ServersFile string `yaml:"serversFile"`
 }
 
 // Auth configures identity-header authorization.
@@ -80,6 +85,34 @@ type Swap struct {
 	// location's countries. Absent means DefaultMismatchRetries; 0 disables
 	// retries. Read it with Config.MismatchRetries.
 	MismatchRetries *int `yaml:"mismatchRetries"`
+	// Exclude names the server kinds a swap keeps gluetun from picking. It
+	// applies only when gluetun.serversFile is set. Read it with
+	// Config.Exclusions.
+	Exclude Exclude `yaml:"exclude"`
+}
+
+// Exclude lists server kinds by gluetun's server-list flags. Each absent
+// field defaults to true (excluded).
+type Exclude struct {
+	// Tor servers route traffic out through a random Tor exit, so the exit
+	// country is not the selected one.
+	Tor *bool `yaml:"tor"`
+	// SecureCore servers are a double hop through another country.
+	SecureCore *bool `yaml:"secureCore"`
+	// Free servers are the provider's crowded free tier.
+	Free *bool `yaml:"free"`
+}
+
+// Exclusions is swap.exclude with defaults applied.
+type Exclusions struct {
+	Tor, SecureCore, Free bool
+}
+
+// Exclusions returns swap.exclude with its defaults (true) applied.
+func (c *Config) Exclusions() Exclusions {
+	def := func(b *bool) bool { return b == nil || *b }
+	e := c.Swap.Exclude
+	return Exclusions{Tor: def(e.Tor), SecureCore: def(e.SecureCore), Free: def(e.Free)}
 }
 
 // MismatchRetries returns swap.mismatchRetries with its default applied.
@@ -159,6 +192,7 @@ func (c *Config) normalize() {
 	if c.Gluetun.URL == "" {
 		c.Gluetun.URL = DefaultGluetunURL
 	}
+	c.Gluetun.ServersFile = strings.TrimSpace(c.Gluetun.ServersFile)
 	c.StateFile = strings.TrimSpace(c.StateFile)
 	c.Auth.IdentityHeader = strings.TrimSpace(c.Auth.IdentityHeader)
 	for i := range c.Auth.Allow {
@@ -350,10 +384,13 @@ func HostIsLoopback(hostport string) bool {
 // Matches reports whether gluetun's current server selection equals this
 // location (set equality, case-insensitive, for countries and cities).
 func (l Location) Matches(countries, cities []string) bool {
-	return setEqualFold(l.Countries, countries) && setEqualFold(l.Cities, cities)
+	return EqualFoldSets(l.Countries, countries) && EqualFoldSets(l.Cities, cities)
 }
 
-func setEqualFold(a, b []string) bool {
+// EqualFoldSets reports whether a and b hold the same strings as sets,
+// compared case-insensitively after trimming; empty entries are ignored, so
+// nil and an empty list are equal.
+func EqualFoldSets(a, b []string) bool {
 	norm := func(in []string) map[string]bool {
 		m := make(map[string]bool, len(in))
 		for _, s := range in {
@@ -387,6 +424,9 @@ func RestartRequiredChanges(running, next *Config) []string {
 	}
 	if running.Gluetun.URL != next.Gluetun.URL {
 		changed = append(changed, "gluetun.url")
+	}
+	if running.Gluetun.ServersFile != next.Gluetun.ServersFile {
+		changed = append(changed, "gluetun.serversFile")
 	}
 	if running.StateFile != next.StateFile {
 		changed = append(changed, "stateFile")

@@ -29,12 +29,17 @@ listen: "127.0.0.1:8080"          # UI + JSON API
 opsListen: "0.0.0.0:9090"         # /healthz, /readyz, /metrics only; empty = off
 gluetun:
   url: "http://127.0.0.1:8000"
+  serversFile: "/gluetun/servers.json"         # empty = no server filtering
 stateFile: "/var/lib/exitswitch/state.json"   # empty = no persistence
 auth:
   identityHeader: "Tailscale-User-Login"
   allow: []
 swap:
   mismatchRetries: 2              # reconnects when the exit country is wrong
+  exclude:                        # server kinds kept out (needs gluetun.serversFile)
+    tor: true
+    secureCore: true
+    free: true
 default: nl
 locations:
   - id: nl
@@ -51,10 +56,14 @@ A complete example is [`examples/config.yaml`](../examples/config.yaml)
 | `listen` | `host:port` | Required. If `auth.identityHeader` is empty, the host must be loopback (`127.0.0.0/8`, `::1` or `localhost`); an empty host (`:8080`), `0.0.0.0`, `::` or any other address is refused and exitswitch does not start. | restart |
 | `opsListen` | `host:port` | Optional; empty disables the ops listener. Must differ from `listen`. | restart |
 | `gluetun.url` | URL | `http` or `https`, with a host; no credentials, query or fragment. A trailing `/` is trimmed; a path prefix is kept. Default `http://127.0.0.1:8000`. | restart |
+| `gluetun.serversFile` | path | Optional; empty (the default) disables server filtering (§2.2). gluetun's server list, normally `/gluetun/servers.json` in gluetun's data directory, mounted read-only into exitswitch. Not checked at startup: it is read on every swap and restore, and a missing or unreadable file only falls back (§2.2). | restart |
 | `stateFile` | path | Optional; empty disables persistence. Its directory must exist and be writable; this is not checked at startup, and a failed write is logged without failing the swap (§7.2). | restart |
 | `auth.identityHeader` | header name | Optional; `[A-Za-z0-9][A-Za-z0-9-]*`. | restart |
 | `auth.allow` | list of strings | Optional; entries must be non-empty. Matched case-insensitively. | hot |
 | `swap.mismatchRetries` | integer | Optional, default `2`, between `0` and `10`. How many times a swap reconnects gluetun when the exit country is not one of the location's countries (§7.3); `0` only warns. Read at the start of each swap. | hot |
+| `swap.exclude.tor` | boolean | Optional, default `true`. Keep Tor servers out of every swap (§2.2). Only with `gluetun.serversFile`. Read at the start of each swap. | hot |
+| `swap.exclude.secureCore` | boolean | Optional, default `true`. Keep Secure Core (double-hop) servers out. | hot |
+| `swap.exclude.free` | boolean | Optional, default `true`. Keep free-tier servers out. | hot |
 | `default` | location id | Required; must be one of `locations[].id`. | hot |
 | `locations` | list | At least one entry. | hot |
 | `locations[].id` | string | `^[a-z0-9][a-z0-9-]{0,31}$`, unique. | hot |
@@ -67,7 +76,8 @@ Strings are trimmed. Unknown keys are an error (the decoder runs with
 most 1 MiB and must be a regular file (symlinks are followed).
 
 Validation is enforced by `TestParseValid`, `TestParseDefaultsGluetunURL`,
-`TestParseInvalid`, `TestIsLoopback`, `TestLoadFile` and
+`TestParseInvalid`, `TestMismatchRetries`, `TestExclusions`, `TestServersFile`,
+`TestIsLoopback`, `TestLoadFile` and
 `TestRunRefusesUnauthenticatedNonLoopbackListen`.
 
 Country and city strings are the VPN provider's own names as gluetun knows them.
@@ -77,7 +87,8 @@ lists the valid choices.
 ### 2.1 gluetun settings exitswitch does not own
 
 exitswitch only ever sets `server_selection.countries` and
-`server_selection.cities`. gluetun ANDs every non-empty server filter, so the
+`server_selection.cities`, plus `server_selection.hostnames` and
+`server_selection.names` when `gluetun.serversFile` is set (§2.2). gluetun ANDs every non-empty server filter, so the
 operator must **not** set any other server filter in gluetun when using exitswitch:
 `SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`, `SERVER_NUMBER`, or a fixed
 endpoint IP (`OPENVPN_ENDPOINT_IP` / `WIREGUARD_ENDPOINT_IP`). A stale filter ANDed with a
@@ -89,9 +100,67 @@ servers that satisfy them.
 When exitswitch can read gluetun's settings (§7), it enforces this: it refuses
 to swap (result `refused`, HTTP 502) when gluetun reports a non-empty
 `regions`, `hostnames`, `names` or `numbers` filter, naming the offending
-filters in the error. It also refuses when gluetun reports
-`provider.name: custom`, which has no server list. Enforced by
-`TestSwapRefusedForIncompatibleGluetunSettings` and `TestForeignFilters`.
+filters in the error. With `gluetun.serversFile` set, exitswitch owns
+`hostnames` and `names` (every swap rewrites both), so they are not refused but
+replaced; `regions` and `numbers` still are. It also refuses when
+gluetun reports `provider.name: custom`, which has no server list. Enforced by
+`TestSwapRefusedForIncompatibleGluetunSettings`,
+`TestSwapRefusedForForeignFiltersWithServerFilter` and `TestForeignFilters`.
+
+### 2.2 Excluding Tor, Secure Core and free servers
+
+gluetun picks a random server among those matching the selection, and its
+special-server filters (`TOR_ONLY`, `SECURE_CORE_ONLY`, `FREE_ONLY`, ...) only
+ever narrow a selection *to* those servers; none excludes them
+(gluetun v3.41.3 `internal/provider/utils/filtering.go`). A plain country
+selection can therefore land on a Tor server (traffic exits through a random Tor
+exit in another country), a Secure Core server (a slow double hop) or a crowded
+free-tier server. gluetun ANDs `server_selection.hostnames` and
+`server_selection.names` with the countries and cities, so exitswitch excludes
+them by sending the hostnames, and when needed the server names, of the
+location's acceptable servers. Names are needed because a Secure Core entry
+reuses the hostname of the server it exits through (it has its own server name
+and entry IPs), so a hostname alone would still let gluetun pick it.
+
+When `gluetun.serversFile` is set, on every swap and on the startup restore
+exitswitch:
+
+1. Reads gluetun's settings (`GET /v1/vpn/settings`) for the provider name, the
+   VPN type (`server_selection.vpn`) and the `*_only` toggles.
+2. Reads the server list fresh (gluetun's updater may rewrite it), at most 64 MiB,
+   and decodes only that provider's entry and, per server, `vpn`, `country`,
+   `city`, `hostname`, `server_name` and the boolean flags.
+3. Keeps the servers whose VPN type equals gluetun's, whose country is one of
+   the location's countries and whose city is one of its cities (when it has
+   any), compared case-insensitively like gluetun; that have every flag a
+   gluetun `*_only` toggle requires; that have none of the kinds
+   `swap.exclude` excludes (`tor`, `secure_core`, `free`); and that have a
+   hostname. Their de-duplicated, sorted hostnames go into the PUT (§7.1).
+4. If an excluded server of the location shares a hostname with an allowed
+   one, the allowed servers' names go into the PUT too (allowed servers
+   without a name are then dropped, since gluetun's names filter cannot select
+   them), and the hostname of any excluded server that would still match both
+   lists is withdrawn. Otherwise `names` is sent as `[]`. Either way gluetun can
+   pick exactly the allowed servers.
+
+If the allowed set cannot be computed (gluetun's settings unreadable or
+without a provider or VPN type, the server list missing, unreadable or without
+the provider, or no server left), the swap is **not** failed: it sends
+`"hostnames":[]` and `"names":[]` (clearing an earlier allow-list, which ANDed
+with the new location would match nothing), logs a warning, increments
+`exitswitch_server_filter_fallbacks_total{reason}` (§8) and sets
+`serverFilterError` in the status (§5) until a later swap computes an allow-list
+again. gluetun then picks among all of the location's servers, as without
+server filtering.
+
+Other gluetun filters (ISPs, categories, the OpenVPN protocol) are not mirrored;
+gluetun still applies them on top of the allow-list.
+
+Enforced by `TestSelect` (which also checks that no excluded server passes
+gluetun's filter with the result), `TestLoad`, `TestLoadErrors`,
+`TestSwapSendsAllowedHostnames`, `TestSwapServerFilterFallback`,
+`TestServerFilterErrorClearsAfterAFilteredSwap` and
+`TestRestoreReappliesServerFilter`.
 
 ## 3. Authorization
 
@@ -175,6 +244,7 @@ cross-site (plain text). Enforced by `TestFormSelectErrorPages` and
   "exitCountryMismatch": false,
   "gluetunError": "gluetun GET /v1/vpn/status: ...",
   "stateError": "renaming state file: ...",
+  "serverFilterError": "server filter not applied (...): ...",
   "retry": {"attempt": 2, "max": 3, "country": "Norway"},
   "lastSwap": {"id": "jp", "result": "success", "error": "", "at": "2026-01-01T12:00:00Z", "by": "alice"}
 }
@@ -193,6 +263,9 @@ cross-site (plain text). Enforced by `TestFormSelectErrorPages` and
   server list.
 - `stateError`: the last `stateFile` write error, omitted when empty; cleared
   by the next successful write (`TestStateWriteFailure`).
+- `serverFilterError`: why the last swap or restore sent no server
+  allow-list although `gluetun.serversFile` is set (§2.2), omitted when empty.
+  The page shows it too (`TestSwapServerFilterFallback`).
 - `retry`: `null` except while a mismatch reconnect (§7.3) runs. `attempt`
   counts connections, so the swap's own connection is attempt 1, the first
   reconnect is attempt 2, and `max` is `1 + swap.mismatchRetries`. `country` is
@@ -271,7 +344,7 @@ from the environment, so the key only ever reaches gluetun. Enforced by
 |---|---|
 | `GET /v1/vpn/status` | Readiness probe and swap polling. |
 | `GET /v1/publicip/ip` | Swap polling and status. |
-| `GET /v1/vpn/settings` | Only `provider.name` and `provider.server_selection.{countries,cities,regions,hostnames,names,numbers}` are decoded (none hold credentials); the rest of the body (which contains credentials) is discarded and never logged, and error bodies from this route are dropped (`TestSelectionReadsOnlyTheServerSelection`, `TestSelectionErrorHidesBody`). Optional: if gluetun's auth config does not grant it, swaps and the restore still work. |
+| `GET /v1/vpn/settings` | Only `provider.name` and `provider.server_selection.{vpn,countries,cities,regions,hostnames,names,numbers}` plus its `*_only` booleans are decoded (none hold credentials); the rest of the body (which contains credentials) is discarded and never logged, and error bodies from this route are dropped (`TestSelectionReadsOnlyTheServerSelection`, `TestSelectionErrorHidesBody`). Optional: if gluetun's auth config does not grant it, swaps and the restore still work, but server filtering (§2.2) falls back on every swap. |
 | `PUT /v1/vpn/settings` | The swap. |
 | `PUT /v1/vpn/status` | Mismatch reconnects (§7.3): `{"status":"stopped"}`, then `{"status":"running"}`. Not sent when `swap.mismatchRetries` is 0 or the first exit matches. |
 
@@ -295,10 +368,18 @@ clears any previous city (an absent or `null` list would keep it):
 {"provider":{"server_selection":{"countries":["Netherlands"],"cities":[]}}}
 ```
 
-No other field is sent. Any 2xx counts as accepted; the plain-text body
+With `gluetun.serversFile` set, the allowed hostnames and names (§2.2) are
+added, each an empty array when not needed or not computable:
+
+```json
+{"provider":{"server_selection":{"countries":["Japan"],"cities":["Tokyo"],"hostnames":["jp-01.example.net","jp-02.example.net"],"names":["JP#1","JP#2"]}}}
+```
+
+Without it, `hostnames` and `names` are never sent. No other field is sent. Any 2xx counts as accepted; the plain-text body
 (`running`, `crashed`, `settings left unchanged`, ...) is logged. A non-2xx is a
 failure and its text (truncated to 512 bytes, folded to one line) becomes the
-error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionErrors`.
+error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionErrors`
+and `TestSwapSendsAllowedHostnames`.
 
 ### 7.2 Swap sequence
 
@@ -307,7 +388,8 @@ error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionEr
    waits for gluetun or after shutdown began).
 2. `GET /v1/vpn/settings`; if it succeeds and reports the `custom` provider or
    an unmanaged server filter (§2.1), the swap is refused (`refused`). If it
-   fails, the check is skipped.
+   fails, the check is skipped. With `gluetun.serversFile` set, the allowed
+   hostnames and names are computed (§2.2).
 3. `GET /v1/publicip/ip` records the pre-swap IP (best effort).
 4. `PUT /v1/vpn/settings`. A non-2xx answer is a definite failure: result
    `gluetun_error`, state untouched, current location unchanged
@@ -315,7 +397,8 @@ error. Enforced by `TestSelectionBody`, `TestSwapHappyPath`, `TestSetSelectionEr
    timeout, shutdown) leaves the outcome unknown, because gluetun applies
    settings on its own context even when the client has gone. exitswitch then
    re-reads `GET /v1/vpn/settings` with a fresh 5 s deadline:
-   - If the selection now equals the location, the PUT counts as accepted and
+   - If the selection now equals what was sent (countries, cities and, when
+     managed, hostnames and names), the PUT counts as accepted and
      the swap continues with step 5. During shutdown it stops after step 5 with
      result `canceled`.
    - Otherwise (or if the read fails) the result is `gluetun_error`, or
@@ -410,12 +493,14 @@ Outcomes:
 | `exitswitch_state_write_failures_total` | counter | | Failed `stateFile` writes after gluetun accepted a swap. |
 | `exitswitch_swap_mismatch_retries_total` | counter | | Mismatch reconnects started (one per stop+start pair, §7.3). A swap that ends with the mismatch warning still counts as `success` in `exitswitch_swaps_total`. |
 | `exitswitch_gluetun_reachable` | gauge | | 1 if the last gluetun probe succeeded, else 0. |
+| `exitswitch_server_filter_fallbacks_total` | counter | `reason` | Swaps and restores that sent no server allow-list although `gluetun.serversFile` is set (§2.2): `gluetun_settings` (settings unreadable, or no provider or VPN type), `server_list` (file missing, unreadable or without the provider), `no_match` (no allowed server for the location). All are pre-initialized to 0. Never incremented without `gluetun.serversFile`. |
 
 Enforced by `TestMismatchRetryThenMatch`, `TestMismatchRetriesExhausted`,
 `TestSetCurrentLocation`, `TestSwapHappyPath`, `TestSwapGluetunError`,
 `TestSwapTimeout`, `TestSwapRefusedForIncompatibleGluetunSettings`,
 `TestShutdownDuringSwap`, `TestStateWriteFailure`,
-`TestHotReloadInvalidKeepsOldConfig` and `TestOpsEndpoints`.
+`TestHotReloadInvalidKeepsOldConfig`, `TestSwapServerFilterFallback` and
+`TestOpsEndpoints`.
 
 ## 9. Startup
 
@@ -435,7 +520,12 @@ Enforced by `TestMismatchRetryThenMatch`, `TestMismatchRetriesExhausted`,
       persistence is disabled).
    3. `GET /v1/vpn/settings`. If gluetun's countries and cities already equal
       the desired location's (set equality, case-insensitive; an absent and an
-      empty city list are equal), nothing is sent. If it reports the `custom`
+      empty city list are equal), and, with `gluetun.serversFile` set, its
+      hostnames and names equal the allowed lists computed now (§2.2; empty
+      when they cannot be computed, which is then reported as a fallback),
+      nothing is sent. Otherwise the location is reapplied, so a gluetun
+      started from its environment (countries only, no hostnames) is
+      restricted to the allowed servers after every pod restart (`TestRestoreReappliesServerFilter`). If it reports the `custom`
       provider, nothing is sent and an error is logged. If the read fails (for
       example 401 because the role does not grant it), a warning is logged and
       the location is applied anyway.
@@ -454,10 +544,11 @@ used. On a change:
 - Invalid or unreadable: the running config is kept, an error is logged and
   `exitswitch_config_reload_failures_total` is incremented
   (`TestHotReloadInvalidKeepsOldConfig`, `TestHotReloadMissingFile`).
-- Valid: `locations`, `default`, `auth.allow` and `swap.mismatchRetries` take effect immediately (`mismatchRetries` from the next swap)
+- Valid: `locations`, `default`, `auth.allow`, `swap.mismatchRetries` and
+  `swap.exclude` take effect immediately (the `swap` keys from the next swap)
   (`TestHotReloadValid`, `TestHotReloadConfigMapSymlinkSwap`).
-- A changed `listen`, `opsListen`, `gluetun.url`, `stateFile` or
-  `auth.identityHeader` is logged as `restart required` with the field name, and
+- A changed `listen`, `opsListen`, `gluetun.url`, `gluetun.serversFile`,
+  `stateFile` or `auth.identityHeader` is logged as `restart required` with the field name, and
   the running value is kept (`TestHotReloadRestartRequiredFieldsNotApplied`).
 
 A reload never triggers a swap. If the current location is removed it stays
@@ -474,7 +565,9 @@ On SIGTERM or SIGINT, in-flight swaps are canceled (result `canceled`, blocked
 
 exitswitch runs as a non-root user (uid 65532) with a read-only root
 filesystem. It writes only the `stateFile` (and a temporary file beside it) and
-needs no other writable path. With a read-only root filesystem the `stateFile`
+needs no other writable path. `gluetun.serversFile` is only read, so gluetun's
+data directory can be mounted read-only (gluetun itself must be able to write
+it, as its updater refreshes the list there). With a read-only root filesystem the `stateFile`
 directory must be a writable volume (an emptyDir keeps the choice across
 container restarts, a PersistentVolumeClaim also across pod deletion), owned by
 or group-writable for uid/gid 65532; otherwise every swap records a state write

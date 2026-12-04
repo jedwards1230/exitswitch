@@ -26,6 +26,10 @@ exitswitch talks only to gluetun's HTTP control server at `gluetun.url`:
    numbers), which would be ANDed with the new country and match no server.
 3. exitswitch sends gluetun a partial VPN settings update that sets only the
    server-selection countries and cities (cities cleared when the location has none).
+   With `gluetun.serversFile` set it also sets the hostnames (and, when needed, server
+   names) of the location's servers that are not Tor, Secure Core or free-tier servers
+   (see
+   [Excluding special servers](#excluding-tor-secure-core-and-free-servers)).
    gluetun stops the VPN and starts it again with a server picked from those filters.
 4. It polls gluetun's VPN status and public IP until the VPN is `running` with a public
    IP that is new (or reappeared after gluetun cleared it during the restart), or until
@@ -39,7 +43,8 @@ exitswitch talks only to gluetun's HTTP control server at `gluetun.url`:
 5. Once gluetun has accepted the change, the location id is written to `stateFile`. On
    the next start exitswitch waits for gluetun and re-applies that location (or
    `default` when there is no saved state or the saved id is no longer configured),
-   skipping the update when gluetun already uses it.
+   skipping the update when gluetun already uses it (including, with server filtering
+   on, the allowed hostnames and names).
 
 Only one swap runs at a time; a second request during a swap gets `409 Conflict`.
 
@@ -75,6 +80,10 @@ opsListen: "0.0.0.0:9090"
 gluetun:
   # gluetun's HTTP control server. Changing it requires a restart.
   url: "http://127.0.0.1:8000"
+  # gluetun's server list (mount gluetun's /gluetun directory read-only).
+  # When set, swaps keep gluetun off the server kinds in swap.exclude. Empty
+  # (the default) disables this. Changing it requires a restart.
+  serversFile: "/gluetun/servers.json"
 
 # Where the last chosen location id is saved (written atomically). Empty
 # disables persistence. The directory must be writable: with a read-only root
@@ -97,6 +106,12 @@ swap:
   # countries, reconnect gluetun (a new random matching server) up to this many
   # times before warning. 0 = warn only. Default 2, range 0-10.
   mismatchRetries: 2
+  # Server kinds kept out of every swap when gluetun.serversFile is set. Each
+  # defaults to true.
+  exclude:
+    tor: true         # exit through a random Tor exit, often in another country
+    secureCore: true  # double hop through another country
+    free: true        # the provider's crowded free tier
 
 # Location id applied when no saved state exists.
 default: nl
@@ -132,20 +147,50 @@ Validation is strict, and an invalid file stops exitswitch from starting:
   id; every location needs at least one country; `default` must be a configured id.
 - `auth.allow` entries are matched case-insensitively.
 - `swap.mismatchRetries` is an integer from 0 to 10 (default 2).
+- `swap.exclude.tor`, `swap.exclude.secureCore` and `swap.exclude.free` are booleans
+  (default `true`); they only act when `gluetun.serversFile` is set.
 - The file must be a regular file (a symlink to one is fine) of at most 1 MiB.
 
 The full field reference is in [`docs/CONTRACT.md`](docs/CONTRACT.md) §2.
+
+### Excluding Tor, Secure Core and free servers
+
+gluetun picks a random server among those matching the selected country and city, and
+it has no filter that *excludes* special servers: `TOR_ONLY`, `SECURE_CORE_ONLY` and
+`FREE_ONLY` only narrow a selection to them. A plain country selection can therefore
+land on a Tor server, whose traffic exits through a random Tor exit (usually in another
+country), a Secure Core server (a slow double hop) or a crowded free-tier server.
+
+Set `gluetun.serversFile` to gluetun's server list (`/gluetun/servers.json`, kept fresh
+by gluetun's updater) and exitswitch adds the hostnames of the location's acceptable
+servers to every swap. gluetun ANDs them with the countries and cities, so it can only
+pick one of those. A Secure Core entry reuses the hostname of the server it exits
+through, so when that happens exitswitch also sends the acceptable servers' names
+(gluetun ANDs those too). On each swap and at startup exitswitch reads the file fresh, takes
+the provider, VPN type and `*_ONLY` toggles from `GET /v1/vpn/settings`, and keeps the
+location's servers of that VPN type that satisfy the toggles and are none of the kinds
+in `swap.exclude`. At startup it also reapplies the location when gluetun's hostnames
+and names are not those lists, so a gluetun started from its own `SERVER_COUNTRIES` is restricted
+after every pod restart.
+
+If the allowed set cannot be computed (the file is missing or unreadable, gluetun's
+settings cannot be read, or no server of the location is left), the swap still
+happens without a server allow-list, as it would without this setting. That is logged
+as a warning, counted in `exitswitch_server_filter_fallbacks_total`, and shown as
+`serverFilterError` in the status and on the page. With this setting exitswitch owns
+gluetun's hostnames and names filters, so do not set `SERVER_HOSTNAMES` or
+`SERVER_NAMES` yourself.
 
 ### Hot reload
 
 exitswitch re-reads the config file about every 10 seconds and compares a hash of its
 content (it does not rely on file-change notifications, which miss the symlink swap
-Kubernetes uses to update a mounted ConfigMap). `locations`, `default`, `auth.allow` and
-`swap.mismatchRetries` (from the next swap on)
+Kubernetes uses to update a mounted ConfigMap). `locations`, `default`, `auth.allow`,
+`swap.mismatchRetries` and `swap.exclude` (both from the next swap on)
 take effect without a restart. An invalid new config is rejected: the previous config
 stays active, an error is logged and `exitswitch_config_reload_failures_total` increases.
-Changes to `listen`, `opsListen`, `gluetun.url`, `stateFile` or `auth.identityHeader`
-are logged as "restart required" and ignored until then. A reload never triggers a swap.
+Changes to `listen`, `opsListen`, `gluetun.url`, `gluetun.serversFile`, `stateFile` or
+`auth.identityHeader` are logged as "restart required" and ignored until then. A reload never triggers a swap.
 
 ### Environment variables and flags
 
@@ -213,6 +258,7 @@ specified in [`docs/CONTRACT.md`](docs/CONTRACT.md) §5 and §6.
 | `exitswitch_swap_mismatch_retries_total` | counter | Reconnects requested because a swap exited in the wrong country (the swap itself still counts as `success`). |
 | `exitswitch_state_write_failures_total` | counter | Failed writes of `stateFile` after gluetun accepted a swap (the swap still succeeds; the status shows `stateError`). |
 | `exitswitch_gluetun_reachable` | gauge | 1 when the last probe of gluetun succeeded. |
+| `exitswitch_server_filter_fallbacks_total{reason}` | counter | Swaps sent without a server allow-list although `gluetun.serversFile` is set, by `reason`: `gluetun_settings`, `server_list` or `no_match` (the status shows `serverFilterError`). |
 
 ## Security model
 
@@ -254,13 +300,14 @@ routes (checked against gluetun v3.41.3):
 | `PUT /v1/vpn/status` | yes, unless `swap.mismatchRetries` is 0 | reconnecting (stop, then start) when the exit country is wrong |
 | `GET /v1/publicip/ip` | yes | waiting for the new exit IP; the page and status |
 | `PUT /v1/vpn/settings` | yes | the swap |
-| `GET /v1/vpn/settings` | optional | at startup, skipping the update when gluetun already uses the restored location; before each swap, refusing the `custom` provider |
+| `GET /v1/vpn/settings` | optional; needed for `gluetun.serversFile` | at startup, skipping the update when gluetun already uses the restored location; before each swap, refusing the `custom` provider and reading the provider, VPN type and `*_ONLY` toggles for server filtering |
 
 Without `GET /v1/vpn/settings`, the startup restore applies the saved location
 unconditionally, so gluetun may reconnect at each exitswitch restart even when nothing
 changed, and the custom-provider and server-filter checks are skipped, so a swap on
 that provider fails with gluetun's validation error, and a stale filter ends in a
-timeout, instead of a clear refusal. With it, the key can read
+timeout, instead of a clear refusal. Server filtering also falls back on every swap,
+since the provider and VPN type are unknown. With it, the key can read
 the VPN credentials, as noted above.
 
 gluetun reads roles from a TOML file at `HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH`
@@ -297,7 +344,8 @@ included.
 Two gluetun settings make swaps fail:
 
 - **Other server filters.** gluetun ANDs every server filter, and exitswitch sets only
-  countries and cities. Do not set `SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`,
+  countries and cities (and hostnames and names with `gluetun.serversFile`). Do not set
+  `SERVER_REGIONS`, `SERVER_HOSTNAMES`, `SERVER_NAMES`,
   `SERVER_NUMBER` or a fixed endpoint IP (`OPENVPN_ENDPOINT_IP`,
   `WIREGUARD_ENDPOINT_IP`): combined with a new country they match no server, gluetun
   keeps retrying, and the swap times out. Policy filters such as ISPs, categories and
@@ -335,6 +383,7 @@ data:
     opsListen: "0.0.0.0:9090"
     gluetun:
       url: "http://127.0.0.1:8000"
+      serversFile: "/gluetun/servers.json"   # gluetun's data dir, mounted read-only
     stateFile: "/var/lib/exitswitch/state.json"
     auth:
       identityHeader: "Tailscale-User-Login"
@@ -410,6 +459,9 @@ spec:
             - name: FIREWALL_OUTBOUND_SUBNETS
               value: "<your-pod-cidr>,<your-service-cidr>"
           volumeMounts:
+            # gluetun's data directory; it writes servers.json here.
+            - name: gluetun-data
+              mountPath: /gluetun
             - name: gluetun-auth
               mountPath: /gluetun/auth
               readOnly: true
@@ -473,11 +525,17 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/exitswitch
+            # gluetun's server list for gluetun.serversFile.
+            - name: gluetun-data
+              mountPath: /gluetun
+              readOnly: true
 
       volumes:
         - name: config
           configMap:
             name: exitswitch
+        - name: gluetun-data
+          emptyDir: {}
         - name: gluetun-auth
           secret:
             secretName: gluetun-auth # key: config.toml (the auth config above)

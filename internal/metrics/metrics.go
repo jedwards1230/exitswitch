@@ -23,6 +23,17 @@ const (
 // Results lists every swap result label value, pre-initialized to zero.
 var Results = []string{ResultSuccess, ResultGluetunError, ResultTimeout, ResultRefused, ResultCanceled}
 
+// Reasons recorded in exitswitch_server_filter_fallbacks_total{reason}: why a
+// swap could not compute the allowed hostnames and sent none.
+const (
+	FallbackSettings   = "gluetun_settings" // provider or VPN type unknown
+	FallbackServerList = "server_list"      // servers file missing or unreadable
+	FallbackNoMatch    = "no_match"         // no allowed server for the location
+)
+
+// FallbackReasons lists every fallback reason, pre-initialized to zero.
+var FallbackReasons = []string{FallbackSettings, FallbackServerList, FallbackNoMatch}
+
 // Metrics holds the registry and the exitswitch collectors.
 type Metrics struct {
 	Registry           *prometheus.Registry
@@ -32,6 +43,7 @@ type Metrics struct {
 	StateWriteFailures prometheus.Counter
 	MismatchRetries    prometheus.Counter
 	GluetunReachable   prometheus.Gauge
+	FilterFallbacks    *prometheus.CounterVec
 
 	currentMu    sync.Mutex      // serializes SetCurrentLocation
 	currentKnown map[string]bool // location label values currently exported
@@ -65,14 +77,21 @@ func New() *Metrics {
 			Name: "exitswitch_gluetun_reachable",
 			Help: "1 if the last probe of gluetun's control server succeeded, else 0.",
 		}),
+		FilterFallbacks: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "exitswitch_server_filter_fallbacks_total",
+			Help: "Swaps sent without a hostname allow-list although gluetun.serversFile is set, by reason.",
+		}, []string{"reason"}),
 	}
 	m.Registry.MustRegister(
-		m.CurrentLocation, m.Swaps, m.ReloadFailures, m.StateWriteFailures, m.MismatchRetries, m.GluetunReachable,
+		m.CurrentLocation, m.Swaps, m.ReloadFailures, m.StateWriteFailures, m.MismatchRetries, m.GluetunReachable, m.FilterFallbacks,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 	for _, r := range Results {
 		m.Swaps.WithLabelValues(r)
+	}
+	for _, r := range FallbackReasons {
+		m.FilterFallbacks.WithLabelValues(r)
 	}
 	return m
 }

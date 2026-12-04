@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "othervpn": {
+    "version": 1,
+    "timestamp": 1700000000,
+    "servers": [
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "hostname": "nl-1.other.example", "ips": ["192.0.2.100"]}
+    ]
+  },
+  "examplevpn": {
+    "version": 4,
+    "timestamp": 1700000000,
+    "servers": [
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL#1", "hostname": "nl-01.example.net", "port_forward": true, "ips": ["192.0.2.1"]},
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL#2", "hostname": "nl-02.example.net", "stream": true, "ips": ["192.0.2.2"]},
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL#3-TOR", "hostname": "nl-03-tor.example.net", "tor": true, "port_forward": true, "ips": ["192.0.2.3"]},
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "server_name": "CH-NL#1", "hostname": "nl-02.example.net", "secure_core": true, "ips": ["192.0.2.40"]},
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL-FREE#1", "hostname": "nl-free-01.example.net", "free": true, "ips": ["192.0.2.5"]},
+      {"vpn": "wireguard", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL#9", "ips": ["192.0.2.9"]},
+      {"vpn": "openvpn", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL#1", "hostname": "nl-01.example.net", "tcp": true, "udp": true, "port_forward": true, "ips": ["192.0.2.1"]},
+      {"vpn": "openvpn", "country": "Netherlands", "city": "Amsterdam", "server_name": "NL#6", "hostname": "nl-06.example.net", "tcp": true, "udp": true, "ips": ["192.0.2.6"]},
+      {"vpn": "wireguard", "country": "Japan", "city": "tokyo", "server_name": "JP#1", "hostname": "jp-01.example.net", "ips": ["198.51.100.1"]},
+      {"vpn": "wireguard", "country": "Japan", "city": "Tokyo", "server_name": "JP#1b", "hostname": "JP-01.example.net", "ips": ["198.51.100.11"]},
+      {"vpn": "wireguard", "country": "Japan", "city": "Osaka", "server_name": "JP#2", "hostname": "jp-02.example.net", "ips": ["198.51.100.2"]},
+      {"vpn": "wireguard", "country": "Japan", "city": "Tokyo", "server_name": "JP#3-TOR", "hostname": "jp-03-tor.example.net", "tor": true, "ips": ["198.51.100.3"]},
+      {"vpn": "wireguard", "country": "Sweden", "city": "Stockholm", "server_name": "SE#1", "hostname": "se-01.example.net", "ips": ["203.0.113.11"]},
+      {"vpn": "wireguard", "country": "Sweden", "city": "Stockholm", "server_name": "SE#2", "hostname": "se-02.example.net", "ips": ["203.0.113.12"]},
+      {"vpn": "wireguard", "country": "Sweden", "city": "Stockholm", "server_name": "SE#1", "hostname": "se-01.example.net", "secure_core": true, "ips": ["203.0.113.13"]},
+      {"vpn": "wireguard", "country": "Sweden", "city": "Stockholm", "server_name": "IS-SE#2", "hostname": "se-02.example.net", "secure_core": true, "ips": ["203.0.113.14"]},
+      {"vpn": "wireguard", "country": "Norway", "city": "Oslo", "hostname": "no-01.example.net", "ips": ["203.0.113.21"]},
+      {"vpn": "wireguard", "country": "Norway", "city": "Oslo", "server_name": "NO#2", "hostname": "no-02.example.net", "ips": ["203.0.113.22"]},
+      {"vpn": "wireguard", "country": "Norway", "city": "Oslo", "server_name": "CH-NO#1", "hostname": "no-01.example.net", "secure_core": true, "ips": ["203.0.113.23"]},
+      {"vpn": "wireguard", "country": "Canada", "city": "Toronto", "server_name": "CA-FREE#1", "hostname": "ca-free-01.example.net", "free": true, "ips": ["203.0.113.200"]}
+    ]
+  }
+}

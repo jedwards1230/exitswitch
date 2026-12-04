@@ -105,6 +105,7 @@ type Service struct {
 	closed     bool // Close was called; no new goroutines may join wg
 	lastSwap   *SwapRecord
 	stateErr   string     // last state-file write error, "" after a success
+	filterErr  string     // why the last swap sent no server allow-list, "" otherwise
 	retry      *RetryView // non-nil while a mismatch reconnect runs
 
 	// lifetime is canceled by Close; it bounds swaps that outlive the
@@ -248,26 +249,32 @@ func (s *Service) swap(ctx context.Context, loc config.Location, by string) (err
 
 	// Refuse up front when gluetun's settings cannot work with a country
 	// switch. Reading the settings may be forbidden by gluetun's auth config;
-	// that only costs these safety checks, so carry on.
-	if sel, serr := s.gl.Selection(ctx); serr != nil {
+	// that only costs these safety checks (and the server filter), so carry on.
+	managed := s.cfg.Load().Gluetun.ServersFile != ""
+	var sel *gluetun.Selection
+	if got, serr := s.gl.Selection(ctx); serr != nil {
 		log.Debug("could not read gluetun settings before swap", "error", serr)
-	} else if rerr := refusal(sel); rerr != nil {
+	} else if rerr := refusal(got, managed); rerr != nil {
 		result = metrics.ResultRefused
 		return rerr
+	} else {
+		sel = &got
 	}
+	u, ferr := s.selectionUpdate(loc, sel)
+	s.recordFilter(log, u, ferr)
 
 	preIP := ""
 	if ip, perr := s.gl.PublicIP(ctx); perr == nil {
 		preIP = ip.IP
 	}
 
-	outcome, perr := s.gl.SetSelection(ctx, loc.Countries, loc.Cities)
+	outcome, perr := s.gl.SetSelection(ctx, u)
 	if perr != nil {
 		// gluetun applies settings on its own context, so when the response
 		// is lost (transport error, client timeout, our shutdown) the switch
 		// may still have happened. A non-2xx answer is a definite rejection.
 		var herr *gluetun.HTTPError
-		applied := !errors.As(perr, &herr) && s.selectionApplied(ctx, loc)
+		applied := !errors.As(perr, &herr) && s.selectionApplied(ctx, u)
 		switch {
 		case applied && ctx.Err() == nil:
 			log.Warn("lost gluetun's response to the settings update, but it applied the location; waiting for the tunnel", "error", perr)
@@ -400,12 +407,13 @@ func (s *Service) setRetry(r *RetryView) {
 }
 
 // refusal explains why gluetun's current settings rule out a country
-// switch, or returns nil.
-func refusal(sel gluetun.Selection) error {
+// switch, or returns nil. managedServers reports whether exitswitch owns the
+// hostnames and names filters (gluetun.serversFile is set).
+func refusal(sel gluetun.Selection, managedServers bool) error {
 	if strings.EqualFold(sel.Provider, gluetun.ProviderCustom) {
 		return fmt.Errorf("%w: gluetun uses the %q provider, which has no server list to select from", ErrRefused, gluetun.ProviderCustom)
 	}
-	if f := sel.ForeignFilters(); len(f) > 0 {
+	if f := sel.ForeignFilters(managedServers); len(f) > 0 {
 		return fmt.Errorf("%w: gluetun has server filters exitswitch does not manage (%s); they are ANDed with the country and would match no server, so remove them from gluetun's configuration",
 			ErrRefused, strings.Join(f, ", "))
 	}
@@ -413,9 +421,9 @@ func refusal(sel gluetun.Selection) error {
 }
 
 // selectionApplied re-reads gluetun's selection after a PUT whose outcome is
-// unknown and reports whether it now equals loc. It uses a fresh short
+// unknown and reports whether it now equals u. It uses a fresh short
 // deadline so it still answers when ctx was canceled.
-func (s *Service) selectionApplied(ctx context.Context, loc config.Location) bool {
+func (s *Service) selectionApplied(ctx context.Context, u gluetun.Update) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), selectionRecheckTimeout)
 	defer cancel()
 	sel, err := s.gl.Selection(ctx)
@@ -423,7 +431,7 @@ func (s *Service) selectionApplied(ctx context.Context, loc config.Location) boo
 		s.log.Debug("could not re-read gluetun's selection after a failed update", "error", err)
 		return false
 	}
-	return loc.Matches(sel.Countries, sel.Cities)
+	return updateMatches(u, sel)
 }
 
 const selectionRecheckTimeout = 5 * time.Second
@@ -536,9 +544,18 @@ func (s *Service) restore(ctx context.Context) {
 		log.Error("gluetun uses the custom provider; exitswitch cannot select locations, skipping restore")
 		return
 	case desired.Matches(sel.Countries, sel.Cities):
-		log.Info("gluetun already uses the desired location; nothing to restore")
+		// With server filtering on, gluetun may run the right location from
+		// its own environment (no allow-list, so possibly an excluded
+		// server): reapply unless its hostnames and names already match.
+		u, ferr := s.selectionUpdate(desired, &sel)
 		s.setCurrent(desired)
-		return
+		if updateMatches(u, sel) {
+			s.recordFilter(log, u, ferr)
+			log.Info("gluetun already uses the desired location; nothing to restore")
+			return
+		}
+		log.Info("gluetun uses the desired location without the allowed-server filter; reapplying it",
+			"hostnames", len(sel.Hostnames), "allowed", len(u.Hostnames))
 	default:
 		for _, l := range cfg.Locations {
 			if l.Matches(sel.Countries, sel.Cities) {
@@ -637,6 +654,7 @@ type StatusView struct {
 	ExitCountryMismatch bool             `json:"exitCountryMismatch"`
 	GluetunError        string           `json:"gluetunError,omitempty"`
 	StateError          string           `json:"stateError,omitempty"`
+	ServerFilterError   string           `json:"serverFilterError,omitempty"`
 	Retry               *RetryView       `json:"retry"`
 	LastSwap            *SwapRecord      `json:"lastSwap"`
 }
@@ -644,7 +662,7 @@ type StatusView struct {
 // Status gathers exitswitch's state plus live gluetun status and public IP.
 func (s *Service) Status(ctx context.Context, user string) StatusView {
 	s.mu.Lock()
-	v := StatusView{User: user, Swapping: s.swapping, StateError: s.stateErr}
+	v := StatusView{User: user, Swapping: s.swapping, StateError: s.stateErr, ServerFilterError: s.filterErr}
 	if s.retry != nil {
 		r := *s.retry
 		v.Retry = &r

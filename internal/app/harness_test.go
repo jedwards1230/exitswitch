@@ -79,6 +79,13 @@ type harnessOpts struct {
 	state  string // initial state file content, if non-empty
 	// putTimeout overrides the gluetun client's PUT timeout (default 2s).
 	putTimeout time.Duration
+	// serverList, when non-empty, is written to <dir>/gluetun/servers.json
+	// and set as gluetun.serversFile. serverListMissing sets the key to a
+	// path that does not exist instead.
+	serverList        string
+	serverListMissing bool
+	// swapYAML, when non-empty, is a YAML "swap:" block appended to the config.
+	swapYAML string
 }
 
 func newHarness(t *testing.T, o harnessOpts) *harness {
@@ -102,6 +109,17 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	if o.yaml != nil {
 		text = o.yaml(h.fake.URL(), h.stateFile)
 	}
+	if o.serverList != "" || o.serverListMissing {
+		path := filepath.Join(h.dir, "gluetun", "servers.json")
+		if o.serverList != "" {
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path, o.serverList)
+		}
+		text = strings.Replace(text, "\nstateFile:", fmt.Sprintf("\n  serversFile: %q\nstateFile:", path), 1)
+	}
+	text += o.swapYAML
 	h.cfgPath = filepath.Join(h.dir, "config.yaml")
 	writeFile(t, h.cfgPath, text)
 	cfg, sum, err := config.LoadFile(h.cfgPath)

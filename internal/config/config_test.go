@@ -134,6 +134,52 @@ func TestMismatchRetries(t *testing.T) {
 	}
 }
 
+func TestExclusions(t *testing.T) {
+	base := "listen: 127.0.0.1:8080\ndefault: nl\nlocations:\n  - id: nl\n    countries: [Netherlands]\n"
+	tests := []struct {
+		name    string
+		extra   string
+		want    Exclusions
+		wantErr string
+	}{
+		{name: "absent excludes every kind", want: Exclusions{Tor: true, SecureCore: true, Free: true}},
+		{name: "empty exclude section keeps the defaults", extra: "swap:\n  exclude: {}\n", want: Exclusions{Tor: true, SecureCore: true, Free: true}},
+		{name: "each kind can be allowed", extra: "swap:\n  exclude:\n    secureCore: false\n    free: false\n", want: Exclusions{Tor: true}},
+		{name: "everything allowed", extra: "swap:\n  exclude: {tor: false, secureCore: false, free: false}\n", want: Exclusions{}},
+		{name: "explicit true", extra: "swap:\n  exclude:\n    tor: true\n", want: Exclusions{Tor: true, SecureCore: true, Free: true}},
+		{name: "unknown kind", extra: "swap:\n  exclude:\n    stream: true\n", wantErr: "field stream not found"},
+		{name: "not a boolean", extra: "swap:\n  exclude:\n    tor: maybe\n", wantErr: "cannot unmarshal"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Parse([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse error = %v, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.Exclusions(); got != tc.want {
+				t.Errorf("Exclusions = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestServersFile(t *testing.T) {
+	c, err := Parse([]byte(validYAML))
+	if err != nil || c.Gluetun.ServersFile != "" {
+		t.Fatalf("absent serversFile = %q (%v), want empty (filtering off)", c.Gluetun.ServersFile, err)
+	}
+	c, err = Parse([]byte(strings.Replace(validYAML, `url: "http://127.0.0.1:8000/"`, "url: \"http://127.0.0.1:8000/\"\n  serversFile: \" /gluetun/servers.json \"", 1)))
+	if err != nil || c.Gluetun.ServersFile != "/gluetun/servers.json" {
+		t.Fatalf("serversFile = %q (%v), want it trimmed", c.Gluetun.ServersFile, err)
+	}
+}
+
 func TestIsLoopback(t *testing.T) {
 	tests := map[string]bool{
 		"127.0.0.1:8080": true,
@@ -235,11 +281,12 @@ func TestRestartRequiredChanges(t *testing.T) {
 	b.Listen = "127.0.0.1:1"
 	b.OpsListen = ""
 	b.Gluetun.URL = "http://127.0.0.1:2"
+	b.Gluetun.ServersFile = "/gluetun/servers.json"
 	b.StateFile = ""
 	b.Auth.IdentityHeader = "X-Other"
 	b.Default = "jp"
 	got := RestartRequiredChanges(a, &b)
-	want := []string{"listen", "opsListen", "gluetun.url", "stateFile", "auth.identityHeader"}
+	want := []string{"listen", "opsListen", "gluetun.url", "gluetun.serversFile", "stateFile", "auth.identityHeader"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("RestartRequiredChanges = %v, want %v", got, want)
 	}

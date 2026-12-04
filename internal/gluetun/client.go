@@ -113,28 +113,49 @@ type PublicIP struct {
 // Selection is the minimal view of gluetun's VPN settings exitswitch reads.
 // None of these fields carry credentials.
 type Selection struct {
-	Provider  string
+	Provider string
+	// VPN is the VPN type gluetun selects servers for ("wireguard" or
+	// "openvpn"), from server_selection.vpn.
+	VPN       string
 	Countries []string
 	Cities    []string
-	// Filters exitswitch does not manage. gluetun ANDs them with the
+	// Filters exitswitch does not manage (Hostnames and Names only when it
+	// does not manage them, see ForeignFilters). gluetun ANDs them with the
 	// countries, so a non-empty one makes a country switch match no server.
 	Regions   []string
 	Hostnames []string
 	Names     []string
 	Numbers   []uint16
+	// Only holds gluetun's *_only toggles, which restrict the selection to
+	// servers with that property.
+	Only OnlyToggles
+}
+
+// OnlyToggles are gluetun's server_selection *_only booleans.
+type OnlyToggles struct {
+	Tor         bool `json:"tor_only"`
+	SecureCore  bool `json:"secure_core_only"`
+	Free        bool `json:"free_only"`
+	Premium     bool `json:"premium_only"`
+	Stream      bool `json:"stream_only"`
+	PortForward bool `json:"port_forward_only"`
+	Owned       bool `json:"owned_only"`
+	MultiHop    bool `json:"multi_hop_only"`
 }
 
 // ForeignFilters names the non-empty server filters exitswitch does not
-// manage, in a stable order.
-func (s Selection) ForeignFilters() []string {
+// manage, in a stable order. When managedServers is true exitswitch owns the
+// hostnames and names filters (it rewrites both on every swap), so they are
+// not reported.
+func (s Selection) ForeignFilters(managedServers bool) []string {
 	var out []string
 	if len(s.Regions) > 0 {
 		out = append(out, "regions")
 	}
-	if len(s.Hostnames) > 0 {
+	if len(s.Hostnames) > 0 && !managedServers {
 		out = append(out, "hostnames")
 	}
-	if len(s.Names) > 0 {
+	if len(s.Names) > 0 && !managedServers {
 		out = append(out, "names")
 	}
 	if len(s.Numbers) > 0 {
@@ -165,20 +186,22 @@ func (c *Client) PublicIP(ctx context.Context) (PublicIP, error) {
 }
 
 // Selection reads GET /v1/vpn/settings and keeps only the provider name and
-// the location filters of the server selection. That response also carries
-// VPN credentials, so nothing else is decoded, retained or logged, and error
-// bodies from this route are dropped.
+// the server selection's VPN type, location filters and *_only toggles. That
+// response also carries VPN credentials, so nothing else is decoded, retained
+// or logged, and error bodies from this route are dropped.
 func (c *Client) Selection(ctx context.Context) (Selection, error) {
 	var out struct {
 		Provider struct {
 			Name            string `json:"name"`
 			ServerSelection struct {
+				VPN       string   `json:"vpn"`
 				Countries []string `json:"countries"`
 				Cities    []string `json:"cities"`
 				Regions   []string `json:"regions"`
 				Hostnames []string `json:"hostnames"`
 				Names     []string `json:"names"`
 				Numbers   []uint16 `json:"numbers"`
+				OnlyToggles
 			} `json:"server_selection"`
 		} `json:"provider"`
 	}
@@ -188,32 +211,55 @@ func (c *Client) Selection(ctx context.Context) (Selection, error) {
 	ss := out.Provider.ServerSelection
 	return Selection{
 		Provider:  out.Provider.Name,
+		VPN:       ss.VPN,
 		Countries: ss.Countries,
 		Cities:    ss.Cities,
 		Regions:   ss.Regions,
 		Hostnames: ss.Hostnames,
 		Names:     ss.Names,
 		Numbers:   ss.Numbers,
+		Only:      ss.OnlyToggles,
 	}, nil
 }
 
-// settingsPatch is the partial body sent to PUT /v1/vpn/settings. Both lists
-// are always non-nil: gluetun keeps the current value for an absent or null
-// list and replaces it for any array, including [] (which clears it).
+// Update is the server selection a swap sends with PUT /v1/vpn/settings.
+type Update struct {
+	Countries []string
+	Cities    []string
+	// Hostnames and Names are sent only when ManageServers is true; an empty
+	// list then clears that gluetun filter.
+	Hostnames     []string
+	Names         []string
+	ManageServers bool
+}
+
+// settingsPatch is the partial body sent to PUT /v1/vpn/settings. Countries
+// and cities are always non-nil: gluetun keeps the current value for an
+// absent or null list and replaces it for any array, including [] (which
+// clears it). Hostnames and names are absent unless exitswitch manages them,
+// and then always arrays.
 type settingsPatch struct {
 	Provider struct {
 		ServerSelection struct {
-			Countries []string `json:"countries"`
-			Cities    []string `json:"cities"`
+			Countries []string  `json:"countries"`
+			Cities    []string  `json:"cities"`
+			Hostnames *[]string `json:"hostnames,omitempty"`
+			Names     *[]string `json:"names,omitempty"`
 		} `json:"server_selection"`
 	} `json:"provider"`
 }
 
 // SelectionBody returns the exact JSON body SetSelection sends.
-func SelectionBody(countries, cities []string) ([]byte, error) {
+func SelectionBody(u Update) ([]byte, error) {
 	var p settingsPatch
-	p.Provider.ServerSelection.Countries = append(make([]string, 0, len(countries)), countries...)
-	p.Provider.ServerSelection.Cities = append(make([]string, 0, len(cities)), cities...)
+	ss := &p.Provider.ServerSelection
+	ss.Countries = append(make([]string, 0, len(u.Countries)), u.Countries...)
+	ss.Cities = append(make([]string, 0, len(u.Cities)), u.Cities...)
+	if u.ManageServers {
+		h := append(make([]string, 0, len(u.Hostnames)), u.Hostnames...)
+		n := append(make([]string, 0, len(u.Names)), u.Names...)
+		ss.Hostnames, ss.Names = &h, &n
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("encoding settings patch: %w", err)
@@ -222,10 +268,12 @@ func SelectionBody(countries, cities []string) ([]byte, error) {
 }
 
 // SetSelection sends PUT /v1/vpn/settings with only the server-selection
-// countries and cities. gluetun answers 200 with a plain-text outcome
-// ("running", "crashed", "settings left unchanged", ...), which is returned.
-func (c *Client) SetSelection(ctx context.Context, countries, cities []string) (string, error) {
-	body, err := SelectionBody(countries, cities)
+// countries and cities, plus the hostnames and names when u.ManageServers is
+// set.
+// gluetun answers 200 with a plain-text outcome ("running", "crashed",
+// "settings left unchanged", ...), which is returned.
+func (c *Client) SetSelection(ctx context.Context, u Update) (string, error) {
+	body, err := SelectionBody(u)
 	if err != nil {
 		return "", err
 	}
