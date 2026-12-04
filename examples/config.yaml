@@ -13,6 +13,11 @@ gluetun:
   # gluetun's HTTP control server. Restart required to change.
   # The API key, if gluetun requires one, comes from EXITSWITCH_GLUETUN_APIKEY.
   url: "http://127.0.0.1:8000"
+  # gluetun's server list (mount gluetun's /gluetun directory read-only). When
+  # set, every swap also sends the hostnames (and, when needed, the server
+  # names) of the location's servers that swap.exclude allows, so gluetun
+  # cannot pick a Tor, Secure Core or free-tier server. Empty (the default) disables this. Restart required to change.
+  serversFile: "/gluetun/servers.json"
 
 # Last chosen location id, restored on startup. Empty disables persistence.
 # Restart required to change.
@@ -32,6 +37,12 @@ swap:
   # many times before warning. 0 only warns. Default 2, at most 10.
   # Hot-reloaded.
   mismatchRetries: 2
+  # Server kinds kept out of every swap; only with gluetun.serversFile. Each
+  # defaults to true. Hot-reloaded.
+  exclude:
+    tor: true
+    secureCore: true
+    free: true
 
 # Location applied when there is no valid persisted choice. Hot-reloaded.
 default: nl

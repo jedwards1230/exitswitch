@@ -13,18 +13,22 @@ import (
 
 func TestSelectionBody(t *testing.T) {
 	tests := []struct {
-		name              string
-		countries, cities []string
-		want              string
+		name string
+		u    Update
+		want string
 	}{
-		{"nil cities become an empty list", []string{"Netherlands"}, nil, `{"provider":{"server_selection":{"countries":["Netherlands"],"cities":[]}}}`},
-		{"empty cities stay an empty list", []string{"Canada"}, []string{}, `{"provider":{"server_selection":{"countries":["Canada"],"cities":[]}}}`},
-		{"cities are sent", []string{"Japan"}, []string{"Tokyo"}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":["Tokyo"]}}}`},
-		{"multiple countries", []string{"Sweden", "Netherlands"}, nil, `{"provider":{"server_selection":{"countries":["Sweden","Netherlands"],"cities":[]}}}`},
+		{"nil cities become an empty list", Update{Countries: []string{"Netherlands"}}, `{"provider":{"server_selection":{"countries":["Netherlands"],"cities":[]}}}`},
+		{"empty cities stay an empty list", Update{Countries: []string{"Canada"}, Cities: []string{}}, `{"provider":{"server_selection":{"countries":["Canada"],"cities":[]}}}`},
+		{"cities are sent", Update{Countries: []string{"Japan"}, Cities: []string{"Tokyo"}}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":["Tokyo"]}}}`},
+		{"multiple countries", Update{Countries: []string{"Sweden", "Netherlands"}}, `{"provider":{"server_selection":{"countries":["Sweden","Netherlands"],"cities":[]}}}`},
+		{"unmanaged hostnames and names are never sent", Update{Countries: []string{"Japan"}, Hostnames: []string{"jp-1.example"}, Names: []string{"JP#1"}}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":[]}}}`},
+		{"managed hostnames and names are sent", Update{Countries: []string{"Japan"}, Hostnames: []string{"jp-1.example", "jp-2.example"}, Names: []string{"JP#1"}, ManageServers: true}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":[],"hostnames":["jp-1.example","jp-2.example"],"names":["JP#1"]}}}`},
+		{"managed without names clears them", Update{Countries: []string{"Japan"}, Hostnames: []string{"jp-1.example"}, ManageServers: true}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":[],"hostnames":["jp-1.example"],"names":[]}}}`},
+		{"managed but none sends empty lists to clear them", Update{Countries: []string{"Japan"}, ManageServers: true}, `{"provider":{"server_selection":{"countries":["Japan"],"cities":[],"hostnames":[],"names":[]}}}`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := SelectionBody(tc.countries, tc.cities)
+			got, err := SelectionBody(tc.u)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +84,7 @@ func TestAPIKeyHeader(t *testing.T) {
 			if ip, err := c.PublicIP(ctx); err != nil || ip.IP != "203.0.113.9" || ip.Country != "Sweden" {
 				t.Fatalf("PublicIP = %+v, %v", ip, err)
 			}
-			if out, err := c.SetSelection(ctx, []string{"Sweden"}, nil); err != nil || out != "running" {
+			if out, err := c.SetSelection(ctx, Update{Countries: []string{"Sweden"}}); err != nil || out != "running" {
 				t.Fatalf("SetSelection = %q, %v", out, err)
 			}
 			wantURIs := []string{PathVPNStatus, PathPublicIP, PathVPNSettings}
@@ -120,7 +124,7 @@ func TestSetSelectionErrors(t *testing.T) {
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			})
-			_, err := New(srv.URL, "").SetSelection(t.Context(), []string{"Japan"}, nil)
+			_, err := New(srv.URL, "").SetSelection(t.Context(), Update{Countries: []string{"Japan"}})
 			var he *HTTPError
 			if !errors.As(err, &he) || he.StatusCode != tc.status {
 				t.Fatalf("err = %v, want an *HTTPError with status %d", err, tc.status)
@@ -176,7 +180,7 @@ func TestSetSelectionTimeout(t *testing.T) {
 	srv, _ := newServer(t, func(http.ResponseWriter, *http.Request) { <-release })
 	defer close(release)
 	c := New(srv.URL, "", WithTimeouts(time.Second, 20*time.Millisecond))
-	if _, err := c.SetSelection(t.Context(), []string{"Japan"}, nil); err == nil {
+	if _, err := c.SetSelection(t.Context(), Update{Countries: []string{"Japan"}}); err == nil {
 		t.Fatal("SetSelection should time out")
 	}
 }
@@ -184,27 +188,38 @@ func TestSetSelectionTimeout(t *testing.T) {
 func TestSelectionReadsOnlyTheServerSelection(t *testing.T) {
 	srv, _ := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"type":"wireguard","provider":{"name":"examplevpn","server_selection":`+
-			`{"countries":["Japan"],"cities":["Tokyo"],"hostnames":["h1"]}},"wireguard":{"private_key":"secret"}}`)
+			`{"vpn":"wireguard","countries":["Japan"],"cities":["Tokyo"],"hostnames":["h1"],`+
+			`"tor_only":false,"secure_core_only":true,"port_forward_only":true,"free_only":null}},`+
+			`"wireguard":{"private_key":"secret"}}`)
 	})
 	sel, err := New(srv.URL, "").Selection(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sel.Provider != "examplevpn" || len(sel.Countries) != 1 || sel.Countries[0] != "Japan" || sel.Cities[0] != "Tokyo" {
+	if sel.Provider != "examplevpn" || sel.VPN != "wireguard" || len(sel.Countries) != 1 || sel.Countries[0] != "Japan" || sel.Cities[0] != "Tokyo" {
 		t.Errorf("Selection = %+v", sel)
 	}
-	if got := sel.ForeignFilters(); len(got) != 1 || got[0] != "hostnames" {
+	if want := (OnlyToggles{SecureCore: true, PortForward: true}); sel.Only != want {
+		t.Errorf("Only = %+v, want %+v", sel.Only, want)
+	}
+	if got := sel.ForeignFilters(false); len(got) != 1 || got[0] != "hostnames" {
 		t.Errorf("ForeignFilters = %v, want [hostnames]", got)
 	}
 }
 
 func TestForeignFilters(t *testing.T) {
-	if got := (Selection{Countries: []string{"Japan"}, Cities: []string{}}).ForeignFilters(); got != nil {
+	if got := (Selection{Countries: []string{"Japan"}, Cities: []string{}}).ForeignFilters(false); got != nil {
 		t.Errorf("countries and cities only: %v, want none", got)
 	}
 	all := Selection{Regions: []string{"r"}, Hostnames: []string{"h"}, Names: []string{"n"}, Numbers: []uint16{1}}
-	if got := all.ForeignFilters(); strings.Join(got, ",") != "regions,hostnames,names,numbers" {
-		t.Errorf("ForeignFilters = %v", got)
+	if got := all.ForeignFilters(false); strings.Join(got, ",") != "regions,hostnames,names,numbers" {
+		t.Errorf("ForeignFilters(false) = %v", got)
+	}
+	if got := all.ForeignFilters(true); strings.Join(got, ",") != "regions,numbers" {
+		t.Errorf("ForeignFilters(true) = %v, want hostnames and names left out when exitswitch manages them", got)
+	}
+	if got := (Selection{Hostnames: []string{"h"}, Names: []string{"n"}}).ForeignFilters(true); got != nil {
+		t.Errorf("managed hostnames and names only: %v, want none", got)
 	}
 }
 

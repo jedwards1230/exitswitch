@@ -54,6 +54,9 @@ func TestOpsEndpoints(t *testing.T) {
 		"exitswitch_swap_mismatch_retries_total 0",
 		"exitswitch_state_write_failures_total 0",
 		"exitswitch_gluetun_reachable 1",
+		`exitswitch_server_filter_fallbacks_total{reason="gluetun_settings"} 0`,
+		`exitswitch_server_filter_fallbacks_total{reason="server_list"} 0`,
+		`exitswitch_server_filter_fallbacks_total{reason="no_match"} 0`,
 		"go_goroutines",
 	} {
 		if !strings.Contains(body, name) {

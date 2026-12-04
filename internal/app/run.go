@@ -84,7 +84,7 @@ func Run(ctx context.Context, opts Options) error {
 	svc.Start()
 	go serve(srv, ln, errCh)
 	log.Info("exitswitch started", "version", opts.Version, "addr", ln.Addr().String(),
-		"gluetun", cfg.Gluetun.URL, "identityHeader", cfg.Auth.IdentityHeader, "locations", len(cfg.Locations))
+		"gluetun", cfg.Gluetun.URL, "serversFile", cfg.Gluetun.ServersFile, "identityHeader", cfg.Auth.IdentityHeader, "locations", len(cfg.Locations))
 
 	select {
 	case <-ctx.Done():

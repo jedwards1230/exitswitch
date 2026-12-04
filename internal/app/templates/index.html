@@ -51,6 +51,9 @@ button.current { border-color: var(--accent); font-weight: 600; }
 {{- with .Status.LastSwap}}
 <dt>Last swap</dt><dd>{{.ID}}: {{.Result}}{{with .By}} by {{.}}{{end}} at {{.At.Format "2006-01-02 15:04:05 UTC"}}{{with .Error}}<br><span class="bad">{{.}}</span>{{end}}</dd>
 {{- end}}
+{{- with .Status.ServerFilterError}}
+<dt>Server filter</dt><dd class="warn">{{.}}</dd>
+{{- end}}
 {{- with .Status.GluetunError}}
 <dt>gluetun</dt><dd class="bad">{{.}}</dd>
 {{- end}}

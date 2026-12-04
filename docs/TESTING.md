@@ -46,8 +46,11 @@ server closely enough to exercise every code path:
   trailing slash fails the request;
 - enforces `X-API-Key` when `State.APIKey` is set;
 - applies `PUT /v1/vpn/settings` as a patch (absent lists keep, arrays
-  replace), answers `settings left unchanged` for an identical selection, and
-  otherwise brings up a new public IP;
+  replace) to countries, cities, hostnames and names, answers `settings left
+  unchanged` for an identical selection, and otherwise brings up a new public
+  IP;
+- reports a VPN type (`VPN`, default `wireguard`) and `*_only` toggles
+  (`Only`) in `GET /v1/vpn/settings`, for server filtering;
 - records every request (`Requests`, `Puts`) and signals `PutStarted` when a
   PUT arrives;
 - can fail or stall on demand: `PutStatus`/`PutBody`, `PutBlock` (stall before
@@ -82,6 +85,8 @@ tests can assert that the settings body never reaches the logs.
 - `TestLocationMatches`: case-insensitive set equality used by the startup
   restore (absent and empty city lists are equal).
 - `TestMismatchRetries`: `swap.mismatchRetries` default, range and type checks.
+- `TestExclusions`, `TestServersFile`: `swap.exclude` defaults (all `true`),
+  overrides and unknown kinds; `gluetun.serversFile` default and trimming.
 - `TestAllowed`: ASCII-only case-insensitive allow-list matching (a Kelvin-sign
   lookalike does not match).
 - `TestHostIsLoopback`: which `Host` values count as loopback for the
@@ -92,7 +97,8 @@ tests can assert that the settings body never reaches the logs.
 ### `internal/gluetun/client_test.go`
 
 - `TestSelectionBody`: the exact PUT body, with `"cities":[]` when a location
-  has no cities.
+  has no cities, `hostnames` and `names` only when managed and as `[]` when
+  not needed or for a fallback.
 - `TestAPIKeyHeader`: `X-API-Key` sent only when configured; exact paths with
   no query string even when the base URL ends in `/`.
 - `TestSetSelectionErrors`, `TestSetSelectionTimeout`: non-2xx text surfaced,
@@ -100,9 +106,25 @@ tests can assert that the settings body never reaches the logs.
 - `TestSelectionReadsOnlyTheServerSelection`, `TestSelectionErrorHidesBody`:
   the minimal decode of `GET /v1/vpn/settings` and no echo of its error body.
 - `TestSetVPNStatus`: the status PUT body, `{"outcome"}` decoding and errors.
-- `TestForeignFilters`: which unmanaged server filters block a swap.
+- `TestForeignFilters`: which unmanaged server filters block a swap, and that
+  hostnames and names do not when exitswitch manages them.
 - `TestClientIgnoresEnvironmentProxy`: the transport never uses an env proxy.
 - `TestGetErrors`: undecodable and unreachable responses.
+
+### `internal/gluetun/serverlist/serverlist_test.go`
+
+Uses the synthetic `testdata/servers.json` (never a real provider list).
+
+- `TestLoad`: only the provider's entry is decoded (key matched
+  case-insensitively), flags absent from the file are false.
+- `TestLoadErrors`: missing file, directory, unknown provider, non-object,
+  truncated and malformed JSON.
+- `TestSelect`: the filter table: default exclusions, configurable
+  exclusions, VPN type, case-insensitive countries and cities, de-duplication,
+  gluetun's `*_only` toggles, names added when a Secure Core entry shares a
+  hostname (and a hostname withdrawn when an excluded server matches both), and
+  the empty results that trigger a fallback. Every case also replays gluetun's
+  filter over the result and fails if an excluded server could be picked.
 
 ### `internal/metrics/metrics_test.go`
 
@@ -139,6 +161,29 @@ tests can assert that the settings body never reaches the logs.
   to gluetun.
 - `TestFormSwapRedirects`: `POST /select` answers 303 and swaps in the
   background.
+
+### `internal/app/serverfilter_test.go`
+
+Server filtering (CONTRACT.md §2.2), against an inline synthetic server list:
+
+- `TestSwapSendsAllowedHostnames`: the PUT carries the location's hostnames
+  (and names when a Secure Core entry shares a hostname) without Tor, Secure
+  Core and free servers; cities, configurable exclusions, the VPN type and
+  gluetun's `*_only` toggles narrow it; hostnames and names exitswitch set
+  earlier are replaced, not refused.
+- `TestSwapServerFilterFallback`: a missing, unparsable or provider-less list,
+  a location with no allowed server, and unreadable gluetun settings each send
+  `"hostnames":[]` and `"names":[]`, still succeed, and show up in `serverFilterError`, on the
+  page and in `exitswitch_server_filter_fallbacks_total{reason}`.
+- `TestServerFilterErrorClearsAfterAFilteredSwap`.
+- `TestSwapRefusedForForeignFiltersWithServerFilter`: regions (and the
+  custom provider) are still refused with managed hostnames and names.
+- `TestSwapLostResponseWithServerFilter`: the lost-response re-read compares
+  hostnames and names too.
+- `TestRestoreReappliesServerFilter`: the restore reapplies the right location
+  when gluetun's hostnames or names are not the allowed lists, skips it when
+  they are, and
+  reports a fallback when the list is missing.
 
 ### `internal/app/retry_test.go`
 
