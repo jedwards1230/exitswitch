@@ -1,7 +1,8 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repository. Build, test, and lint commands
-live in [CONTRIBUTING.md](CONTRIBUTING.md).
+@CONTRIBUTING.md
+
+Guidance for coding agents working in this repository.
 
 **exitswitch** hot-swaps the exit location of a gluetun VPN container. It serves a
 server-rendered page and a small JSON API on `listen`, turns a chosen location id from
