@@ -4,7 +4,7 @@
 # Runs natively on the build host and cross-compiles to $TARGETARCH, so a
 # multi-arch build never runs the compiler under QEMU emulation. The Go minor
 # version tracks the `go` directive in go.mod.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 WORKDIR /src
 
 ARG TARGETOS
